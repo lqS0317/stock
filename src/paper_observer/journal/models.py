@@ -1,0 +1,23 @@
+"""模拟买入日志模型。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+
+
+@dataclass(frozen=True)
+class SimulatedBuy:
+    id: int
+    symbol: str
+    pattern_tag: str
+    buy_price: Decimal
+    projected_price: Decimal | None
+    entry_time: datetime
+    rule_version: str
+    status: str
+    created_at: datetime
+    protective_price: Decimal | None = None
+    sell_price: Decimal | None = None
+    sell_time: datetime | None = None

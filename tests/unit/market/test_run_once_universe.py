@@ -1,0 +1,72 @@
+import threading
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from paper_observer.config.loader import load_config
+from paper_observer.scheduler.runner import run_once
+
+
+def _config(tmp_path: Path, symbols_yaml: str):
+    example = Path("config/local.example.yaml").read_text(encoding="utf-8")
+    text = example.replace("data/paper_observer.db", str(tmp_path / "obs.db"))
+    text = text.replace("symbols: []", symbols_yaml)
+    text = text.replace("request_delay_ms: 200", "request_delay_ms: 0")
+    local = tmp_path / "local.yaml"
+    local.write_text(text, encoding="utf-8")
+    return load_config(local)
+
+
+def test_run_once_scans_full_usdt_perpetual_market_when_symbols_empty(tmp_path: Path):
+    config = _config(tmp_path, "symbols: []")
+    client = MagicMock()
+    client.list_usdt_perpetuals.return_value = ["ADAUSDT", "BTCUSDT"]
+    client.fetch_klines.side_effect = ValueError("offline")
+
+    assert run_once(config, client=client) == 0
+    client.list_usdt_perpetuals.assert_called_once()
+    assert {call.args[0] for call in client.fetch_klines.call_args_list} == {
+        "ADAUSDT",
+        "BTCUSDT",
+    }
+
+
+def test_run_once_keeps_explicit_symbol_subset(tmp_path: Path):
+    config = _config(tmp_path, "symbols: [BTCUSDT]")
+    client = MagicMock()
+    client.fetch_klines.side_effect = ValueError("offline")
+
+    assert run_once(config, client=client) == 0
+    client.list_usdt_perpetuals.assert_not_called()
+    assert {call.args[0] for call in client.fetch_klines.call_args_list} == {"BTCUSDT"}
+
+
+def test_run_once_fetches_symbols_concurrently(tmp_path: Path):
+    config = _config(tmp_path, "symbols: [BTCUSDT, ETHUSDT, SOLUSDT, BNBUSDT]")
+    started: list[str] = []
+    lock = threading.Lock()
+    release = threading.Event()
+
+    def fetch(symbol, **kwargs):
+        with lock:
+            started.append(symbol)
+            if len(started) >= 4:
+                release.set()
+        assert release.wait(1)
+        raise ValueError("offline")
+
+    client = MagicMock()
+    client.fetch_klines.side_effect = fetch
+
+    assert run_once(config, client=client) == 0
+    assert set(started) == {"BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"}
+
+
+def test_fetch_concurrency_rejects_unbounded_burst(tmp_path: Path):
+    example = Path("config/local.example.yaml").read_text(encoding="utf-8")
+    text = example.replace("fetch_concurrency: 8", "fetch_concurrency: 50")
+    local = tmp_path / "local.yaml"
+    local.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="fetch_concurrency"):
+        load_config(local)

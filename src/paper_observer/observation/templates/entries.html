@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>U 本位模拟观察</title>
+  <style>
+    body {
+      font-family: ui-sans-serif, system-ui, sans-serif;
+      margin: 2rem;
+      background: #fff;
+      color: #1a1a1a;
+    }
+    h1 { font-size: 1.25rem; margin: 0 0 0.25rem; }
+    p.note { margin: 0 0 1rem; color: #444; }
+    .table-wrap { overflow-x: auto; }
+    table { border-collapse: collapse; width: 100%; min-width: 1280px; }
+    th, td { border: 1px solid #ccc; padding: 0.4rem 0.6rem; text-align: left; color: #1a1a1a; white-space: nowrap; }
+    th { background: #f4f4f4; }
+  </style>
+</head>
+<body>
+  <h1>模拟买入</h1>
+    <p class="note">仅纸面记录，不构成投资建议。未卖出时，浮动涨跌幅按当前价格相对买入价计算。已卖出时按卖出价计算。保护价会随新的箱体或波段低点更新，收盘跌破才卖出。</p>
+  <div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>交易对</th>
+        <th>形态</th>
+        <th>预测价</th>
+        <th>买入价</th>
+        <th>当前价格</th>
+        <th>保护价</th>
+        <th>卖出价</th>
+        <th>卖出时间</th>
+        <th>浮动涨跌幅 %</th>
+        <th>最高涨幅 %</th>
+        <th>最大回撤 %</th>
+        <th>持有时长</th>
+        <th>规则版本</th>
+        <th>买入时间</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td>{{ row.symbol }}</td>
+        <td>{{ row.pattern_tag }}</td>
+        <td>{{ row.projected_price }}</td>
+        <td>{{ row.buy_price }}</td>
+        <td>{{ row.last_price }}</td>
+        <td>{{ row.protective_price }}</td>
+        <td>{{ row.sell_price }}</td>
+        <td>{{ row.sell_time }}</td>
+        <td>{{ row.floating_change_pct }}</td>
+        <td>{{ row.max_gain_pct }}</td>
+        <td>{{ row.max_drawdown_pct }}</td>
+        <td>{{ row.hold_duration }}</td>
+        <td>{{ row.rule_version }}</td>
+        <td>{{ row.entry_time }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="14">还没有模拟买入。</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</body>
+</html>

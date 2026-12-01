@@ -1,7 +1,7 @@
 {
   "integration": "cursor-agent",
   "version": "0.8.2.dev0",
-  "installed_at": "2026-07-14T03:36:27.881146+00:00",
+  "installed_at": "2026-11-30T10:19:12.879033+00:00",
   "files": {
     ".cursor/skills/speckit-analyze/SKILL.md": "23d10a774acad3a26e5ab01041eb65a39e627aadee6e0e366d79713ad054fdf6",
     ".cursor/skills/speckit-checklist/SKILL.md": "2db3121cd5d97ca2c0902be413d39d9ec0d9323932a976330eefa208e72a483a",

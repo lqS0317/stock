@@ -1,0 +1,17 @@
+rule_version: v1
+interval: 15m
+
+box:
+  lookback: 50
+  max_amplitude_pct: 3.0
+  min_valid_lows: 3
+  volume_multiple: 1.5
+
+pivot:
+  left: 2
+  right: 2
+
+higher_high:
+  min_swing_highs: 2
+  min_swing_lows: 2
+  pullback_tolerance_pct: 1.0

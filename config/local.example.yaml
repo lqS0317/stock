@@ -1,0 +1,15 @@
+# 留空：每轮扫描全部正在交易的 U 本位 USDT 永续。
+# 只想扫一部分时再填写，例如 symbols: [BTCUSDT, ETHUSDT]
+symbols: []
+
+poll_interval_seconds: 60
+# 同时拉取的合约数，最大 10。限流时按 Retry-After 暂停。
+fetch_concurrency: 8
+# 仅当 fetch_concurrency 为 1 时，两次请求之间停顿这么久。
+request_delay_ms: 200
+
+bind_host: 127.0.0.1
+bind_port: 8765
+
+database_path: data/paper_observer.db
+rules_path: config/rules/v1.yaml

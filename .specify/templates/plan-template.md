@@ -31,7 +31,31 @@
 
 *GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
 
-[Gates determined based on constitution file]
+The plan MUST explicitly answer each gate below. Any failure MUST be recorded in
+Complexity Tracking with a reason and a simpler alternative that was rejected.
+
+- **Paper-trading boundary**: Confirms the feature remains a personal local observer and
+  does not place, cancel, or modify real exchange orders, and is not framed as investment
+  advice.
+- **Public market data only**: Confirms Binance public USDT-M perpetual market data only;
+  no trading API keys, order endpoints, or broker SDKs.
+- **Closed-candle validity**: Confirms signals and simulated buys use only closed
+  15-minute candles; no buy on an unclosed candle.
+- **Pattern rules**: Documents which of the two structures are touched (box breakout and/or
+  higher-high), and how buy timing follows the constitution rules (breakout close vs
+  projected pullback ±1%).
+- **Simulated entry persistence**: Explains persistence of each simulated buy with pattern
+  tag, and web metrics for floating change, max gain, max drawdown, and hold duration.
+- **v1 no-exit scope**: Confirms no sell, take-profit, or stop-loss recording unless the
+  constitution is amended first.
+- **Config and rule versioning**: Documents configurable pattern parameters and the rule
+  version persisted so reruns do not silently rewrite historical records.
+- **Offline-testable core logic**: Lists failing-first tests for pattern detection, swing
+  extraction, projected entry, and/or P&L without a live exchange, covering normal samples,
+  missing bars, and boundary prices.
+- **Security and delivery constraints**: Local web services bind only to `127.0.0.1` (not
+  `0.0.0.0`, `::`, LAN, or tunnels); no hardcoded/committed secrets; parameterized DB access;
+  no shell interpolation of external input; Chinese code comments; Conventional Commits.
 
 ## Project Structure
 

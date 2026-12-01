@@ -100,6 +100,40 @@
 - **[Entity 1]**: [What it represents, key attributes without implementation]
 - **[Entity 2]**: [What it represents, relationships to other entities]
 
+## Constitution Alignment *(mandatory)*
+
+<!--
+  ACTION REQUIRED: Confirm how this feature complies with the project constitution.
+  Use NEEDS CLARIFICATION when the user request does not provide enough detail.
+-->
+
+### Scope Boundaries
+
+- **Paper trading only**: [Confirm this remains a personal local Binance USDT-M observer
+  with simulated buys only; no real order place/cancel/modify; not investment advice]
+- **Public market data only**: [Confirm Binance public USDT-M perpetual data only; no
+  trading API keys, order endpoints, or broker SDKs]
+- **Localhost web binding**: [If a local web page/service is touched, confirm bind to
+  `127.0.0.1` only with no tunnel/LAN exposure]
+
+### Patterns, Entries, and Metrics
+
+- **Closed-candle validity**: [Confirm signals/entries use closed 15-minute candles only]
+- **Pattern coverage**: [State whether box breakout and/or higher-high structure are
+  touched, and how buy timing follows constitution rules]
+- **Simulated entry persistence**: [Describe pattern-tag persistence and web metrics:
+  floating change, max gain, max drawdown, hold duration]
+- **v1 no-exit scope**: [Confirm no sell / take-profit / stop-loss unless constitution is
+  amended]
+- **Rule/config versioning**: [List configurable pattern parameters and how versions are
+  stored so reruns do not silently change historical records]
+
+### Test-First Expectations
+
+- **Core logic tests**: [List failing-first unit tests for pattern detection, swing
+  extraction, projected entry, and/or P&L without a live exchange]
+- **Edge coverage**: [Confirm tests cover normal samples, missing bars, and boundary prices]
+
 ## Success Criteria *(mandatory)*
 
 <!--
