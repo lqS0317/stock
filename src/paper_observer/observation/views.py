@@ -52,6 +52,7 @@ def render_entries_page() -> str:
                     str(buy.projected_price) if buy.projected_price is not None else ""
                 ),
                 "buy_price": str(buy.buy_price),
+                "quote_usdt": str(buy.quote_usdt) if buy.quote_usdt is not None else _MISSING,
                 "last_price": prices.get(buy.symbol, _MISSING),
                 "protective_price": (
                     str(buy.protective_price) if buy.protective_price is not None else _MISSING

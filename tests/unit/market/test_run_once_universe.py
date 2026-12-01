@@ -63,6 +63,39 @@ def test_run_once_fetches_symbols_concurrently(tmp_path: Path):
     assert set(started) == {"BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"}
 
 
+def test_live_trading_requires_key_without_echoing_it(tmp_path: Path):
+    example = Path("config/local.example.yaml").read_text(encoding="utf-8")
+    local = tmp_path / "local.yaml"
+    local.write_text(
+        example.replace("live_trading: false", "live_trading: true").replace(
+            'api_key: ""', 'api_key: "super-secret-key"'
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="api_secret") as raised:
+        load_config(local)
+    assert "super-secret-key" not in str(raised.value)
+
+
+def test_leverage_and_margin_type_are_bounded(tmp_path: Path):
+    example = Path("config/local.example.yaml").read_text(encoding="utf-8")
+    local = tmp_path / "local.yaml"
+    local.write_text(example.replace("leverage: 1", "leverage: 200"), encoding="utf-8")
+    with pytest.raises(ValueError, match="leverage"):
+        load_config(local)
+    local.write_text(example.replace("margin_type: ISOLATED", "margin_type: BOTH"), encoding="utf-8")
+    with pytest.raises(ValueError, match="margin_type"):
+        load_config(local)
+
+
+def test_buy_quote_usdt_must_be_positive(tmp_path: Path):
+    example = Path("config/local.example.yaml").read_text(encoding="utf-8")
+    local = tmp_path / "local.yaml"
+    local.write_text(example.replace("buy_quote_usdt: 100", "buy_quote_usdt: 0"), encoding="utf-8")
+    with pytest.raises(ValueError, match="buy_quote_usdt"):
+        load_config(local)
+
+
 def test_fetch_concurrency_rejects_unbounded_burst(tmp_path: Path):
     example = Path("config/local.example.yaml").read_text(encoding="utf-8")
     text = example.replace("fetch_concurrency: 8", "fetch_concurrency: 50")

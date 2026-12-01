@@ -83,7 +83,9 @@ def process_symbol_candles(
 
     inserted_ids: list[int] = []
     for signal in detect_signals(signal_candles, config):
-        buy = journal_store.insert_simulated_buy(conn, signal)
+        buy = journal_store.insert_simulated_buy(
+            conn, signal, quote_usdt=config.buy_quote_usdt
+        )
         if buy is not None:
             _remember_protective_price(conn, buy.id, signal_candles, config)
             _save_metrics(conn, buy, closed, now)

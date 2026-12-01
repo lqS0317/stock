@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS simulated_buys (
   protective_price TEXT,
   sell_price TEXT,
   sell_time TEXT,
+  quote_usdt TEXT,
   created_at TEXT NOT NULL
 );
 

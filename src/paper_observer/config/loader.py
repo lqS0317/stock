@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,12 @@ class AppConfig:
     database_path: Path
     rules_path: Path
     rules: PatternRuleSet
+    buy_quote_usdt: Decimal
+    live_trading: bool
+    api_key: str
+    api_secret: str
+    leverage: int
+    margin_type: str
 
 
 def setup_logging(level: int = logging.INFO) -> None:
@@ -68,6 +75,18 @@ def _require_positive_int(value: Any, name: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         raise ValueError(f"{name} must be a positive int")
     return value
+
+
+def _require_positive_decimal(value: Any, name: str) -> Decimal:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a positive number")
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError(f"{name} must be a positive number") from exc
+    if amount <= 0:
+        raise ValueError(f"{name} must be a positive number")
+    return amount
 
 
 def _require_positive_float(value: Any, name: str) -> float:
@@ -131,6 +150,41 @@ def load_rules(path: Path | str) -> PatternRuleSet:
     )
 
 
+def _require_secret(value: Any, name: str) -> str:
+    """读取密钥。报错不带回填内容，避免密钥进日志。"""
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    secret = value.strip()
+    if not secret or any(ch.isspace() for ch in secret):
+        raise ValueError(f"{name} is required when live_trading is true")
+    return secret
+
+
+def _load_trading(raw: dict[str, Any]) -> tuple[bool, str, str, int, str]:
+    live = raw.get("live_trading", False)
+    if not isinstance(live, bool):
+        raise ValueError("live_trading must be true or false")
+
+    leverage = raw.get("leverage", 1)
+    if not isinstance(leverage, int) or isinstance(leverage, bool) or not 1 <= leverage <= 125:
+        raise ValueError("leverage must be an int from 1 to 125")
+
+    margin_raw = raw.get("margin_type", "ISOLATED")
+    if not isinstance(margin_raw, str):
+        raise ValueError("margin_type must be ISOLATED or CROSSED")
+    margin_type = margin_raw.strip().upper()
+    if margin_type not in {"ISOLATED", "CROSSED"}:
+        raise ValueError("margin_type must be ISOLATED or CROSSED")
+
+    if live:
+        api_key = _require_secret(raw.get("api_key"), "api_key")
+        api_secret = _require_secret(raw.get("api_secret"), "api_secret")
+    else:
+        api_key = str(raw.get("api_key") or "").strip()
+        api_secret = str(raw.get("api_secret") or "").strip()
+    return live, api_key, api_secret, leverage, margin_type
+
+
 def load_config(path: Path | str) -> AppConfig:
     """加载本地运行配置并嵌套加载规则版本。"""
     config_path = Path(path)
@@ -164,6 +218,8 @@ def load_config(path: Path | str) -> AppConfig:
     if not 1 <= fetch_concurrency <= 10:
         raise ValueError("fetch_concurrency must be an int from 1 to 10")
 
+    live_trading, api_key, api_secret, leverage, margin_type = _load_trading(raw)
+
     return AppConfig(
         symbols=list(symbols),
         poll_interval_seconds=_require_positive_int(
@@ -176,4 +232,12 @@ def load_config(path: Path | str) -> AppConfig:
         database_path=database_path,
         rules_path=rules_path,
         rules=load_rules(rules_path),
+        buy_quote_usdt=_require_positive_decimal(
+            raw.get("buy_quote_usdt"), "buy_quote_usdt"
+        ),
+        live_trading=live_trading,
+        api_key=api_key,
+        api_secret=api_secret,
+        leverage=leverage,
+        margin_type=margin_type,
     )

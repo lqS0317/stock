@@ -13,3 +13,16 @@ bind_port: 8765
 
 database_path: data/paper_observer.db
 rules_path: config/rules/v1.yaml
+
+# 每笔买入使用的 USDT 金额。
+buy_quote_usdt: 100
+
+# 真实交易。false 时只做模拟，密钥可以留空。
+# 密钥只写在本机的 config/local.yaml，不要写进 example，也不要提交到 git。
+live_trading: false
+api_key: ""
+api_secret: ""
+# 开仓杠杆，1 到 125。
+leverage: 1
+# ISOLATED 逐仓，CROSSED 全仓。
+margin_type: ISOLATED

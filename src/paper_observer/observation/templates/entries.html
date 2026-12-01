@@ -13,7 +13,7 @@
     h1 { font-size: 1.25rem; margin: 0 0 0.25rem; }
     p.note { margin: 0 0 1rem; color: #444; }
     .table-wrap { overflow-x: auto; }
-    table { border-collapse: collapse; width: 100%; min-width: 1280px; }
+    table { border-collapse: collapse; width: 100%; min-width: 1400px; }
     th, td { border: 1px solid #ccc; padding: 0.4rem 0.6rem; text-align: left; color: #1a1a1a; white-space: nowrap; }
     th { background: #f4f4f4; }
   </style>
@@ -29,6 +29,7 @@
         <th>形态</th>
         <th>预测价</th>
         <th>买入价</th>
+        <th>买入金额 USDT</th>
         <th>当前价格</th>
         <th>保护价</th>
         <th>卖出价</th>
@@ -48,6 +49,7 @@
         <td>{{ row.pattern_tag }}</td>
         <td>{{ row.projected_price }}</td>
         <td>{{ row.buy_price }}</td>
+        <td>{{ row.quote_usdt }}</td>
         <td>{{ row.last_price }}</td>
         <td>{{ row.protective_price }}</td>
         <td>{{ row.sell_price }}</td>
@@ -60,7 +62,7 @@
         <td>{{ row.entry_time }}</td>
       </tr>
       {% else %}
-      <tr><td colspan="14">还没有模拟买入。</td></tr>
+      <tr><td colspan="15">还没有模拟买入。</td></tr>
       {% endfor %}
     </tbody>
   </table>

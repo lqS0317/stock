@@ -21,3 +21,4 @@ class SimulatedBuy:
     protective_price: Decimal | None = None
     sell_price: Decimal | None = None
     sell_time: datetime | None = None
+    quote_usdt: Decimal | None = None

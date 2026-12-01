@@ -25,6 +25,7 @@ def connect(db_path: Path | str) -> sqlite3.Connection:
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
     _migrate_sell_columns(conn)
+    _migrate_quote_amount(conn)
     conn.commit()
 
 
@@ -74,6 +75,14 @@ def _migrate_sell_columns(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
 
 
+def _migrate_quote_amount(conn: sqlite3.Connection) -> None:
+    """给已有库补上每笔买入金额。旧记录保持为空。"""
+    columns = {item[1] for item in conn.execute("PRAGMA table_info(simulated_buys)")}
+    if "quote_usdt" in columns:
+        return
+    conn.execute("ALTER TABLE simulated_buys ADD COLUMN quote_usdt TEXT")
+
+
 def has_open_buy(conn: sqlite3.Connection, symbol: str) -> bool:
     return get_open_buy(conn, symbol) is not None
 
@@ -89,11 +98,15 @@ def get_open_buy(conn: sqlite3.Connection, symbol: str) -> SimulatedBuy | None:
 
 
 def insert_simulated_buy(
-    conn: sqlite3.Connection, signal: PatternSignal
+    conn: sqlite3.Connection,
+    signal: PatternSignal,
+    quote_usdt: Decimal | None = None,
 ) -> SimulatedBuy | None:
     """插入模拟买入；若该符号已有 open 记录则跳过并返回 None。"""
     if has_open_buy(conn, signal.symbol):
         return None
+    if quote_usdt is not None and quote_usdt <= 0:
+        raise ValueError("quote_usdt must be positive")
 
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     entry_time = signal.signal_time.astimezone(timezone.utc).isoformat()
@@ -104,8 +117,8 @@ def insert_simulated_buy(
         """
         INSERT INTO simulated_buys (
           symbol, pattern_tag, buy_price, projected_price,
-          entry_time, rule_version, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?)
+          entry_time, rule_version, status, quote_usdt, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
         """,
         (
             signal.symbol,
@@ -114,6 +127,7 @@ def insert_simulated_buy(
             projected,
             entry_time,
             signal.rule_version,
+            str(quote_usdt) if quote_usdt is not None else None,
             now,
         ),
     )
@@ -227,4 +241,5 @@ def _row_to_buy(row: sqlite3.Row) -> SimulatedBuy:
         protective_price=_optional_decimal(row, "protective_price"),
         sell_price=_optional_decimal(row, "sell_price"),
         sell_time=_optional_time(row, "sell_time"),
+        quote_usdt=_optional_decimal(row, "quote_usdt"),
     )

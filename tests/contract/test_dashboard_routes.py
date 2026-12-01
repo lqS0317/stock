@@ -29,6 +29,7 @@ def test_get_root_contains_required_columns(tmp_path: Path):
             signal_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
             rule_version="v1",
         ),
+        quote_usdt=Decimal("100"),
     )
 
     app = create_app(config, testing=True)
@@ -42,6 +43,7 @@ def test_get_root_contains_required_columns(tmp_path: Path):
         "形态",
         "预测价",
         "买入价",
+        "买入金额 USDT",
         "当前价格",
         "保护价",
         "卖出价",
@@ -52,6 +54,7 @@ def test_get_root_contains_required_columns(tmp_path: Path):
     ]:
         assert col in html
     assert "箱体突破" in html
+    assert ">100<" in html
     assert "105.25" in html
     assert "5.2500" in html
     store.upsert_buy_metrics(

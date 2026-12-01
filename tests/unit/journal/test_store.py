@@ -17,6 +17,15 @@ def _signal(symbol: str = "BTCUSDT") -> PatternSignal:
     )
 
 
+def test_insert_records_quote_amount(tmp_path: Path):
+    db = tmp_path / "t.db"
+    conn = store.connect(db)
+    store.init_db(conn)
+    buy = store.insert_simulated_buy(conn, _signal(), quote_usdt=Decimal("100"))
+    assert buy is not None
+    assert buy.quote_usdt == Decimal("100")
+
+
 def test_insert_and_reject_second_open(tmp_path: Path):
     db = tmp_path / "t.db"
     conn = store.connect(db)
