@@ -86,7 +86,7 @@ class BinanceUMPublicClient:
         raise RuntimeError("rate limit retries exhausted")
 
     def list_usdt_perpetuals(self) -> list[str]:
-        """列出正在交易的 U 本位 USDT 永续，排除交割合约和已下架合约。"""
+        """列出正在交易的 U 本位 USDT 永续，含股票类永续，排除交割和已下架。"""
         url = f"{self.base_url}/fapi/v1/exchangeInfo"
         resp = self._request(url)
         payload = resp.json()
@@ -100,7 +100,8 @@ class BinanceUMPublicClient:
                 continue
             if row.get("status") != "TRADING":
                 continue
-            if row.get("contractType") != "PERPETUAL":
+            # PERPETUAL 是币类永续，TRADIFI_PERPETUAL 是美股等股票类永续。
+            if row.get("contractType") not in {"PERPETUAL", "TRADIFI_PERPETUAL"}:
                 continue
             if row.get("quoteAsset") != "USDT":
                 continue

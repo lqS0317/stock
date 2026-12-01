@@ -67,6 +67,12 @@ def test_list_usdt_perpetuals_keeps_only_trading_usdt_perpetuals():
                 "quoteAsset": "USDT",
             },
             {
+                "symbol": "SOXLUSDT",
+                "status": "TRADING",
+                "contractType": "TRADIFI_PERPETUAL",
+                "quoteAsset": "USDT",
+            },
+            {
                 "symbol": "BTCUSDT_241227",
                 "status": "TRADING",
                 "contractType": "CURRENT_QUARTER",
@@ -89,7 +95,7 @@ def test_list_usdt_perpetuals_keeps_only_trading_usdt_perpetuals():
     session.get.return_value = resp
 
     client = BinanceUMPublicClient(session=session)
-    assert client.list_usdt_perpetuals() == ["BTCUSDT", "ETHUSDT"]
+    assert client.list_usdt_perpetuals() == ["BTCUSDT", "ETHUSDT", "SOXLUSDT"]
     args, kwargs = session.get.call_args
     assert args[0].endswith("/fapi/v1/exchangeInfo")
     assert "params" not in kwargs or not kwargs["params"]

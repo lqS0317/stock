@@ -1,4 +1,4 @@
-# 留空：每轮扫描全部正在交易的 U 本位 USDT 永续。
+# 留空：每轮扫描全部正在交易的 U 本位 USDT 永续，含股票类永续。
 # 只想扫一部分时再填写，例如 symbols: [BTCUSDT, ETHUSDT]
 symbols: []
 
