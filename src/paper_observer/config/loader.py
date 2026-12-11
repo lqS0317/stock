@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
+from dotenv import load_dotenv
 
 logger = logging.getLogger("paper_observer")
 
@@ -77,7 +80,8 @@ class AppConfig:
     fetch_concurrency: int
     bind_host: str
     bind_port: int
-    database_path: Path
+    database_url: str
+    scheduler_lock_path: Path
     rules_path: Path
     rules: PatternRuleSet
     buy_quote_usdt: Decimal
@@ -302,11 +306,6 @@ def load_config(path: Path | str) -> AppConfig:
     rules_raw = Path(str(raw.get("rules_path") or "config/rules/v1.yaml"))
     rules_path = rules_raw if rules_raw.is_absolute() else (Path.cwd() / rules_raw).resolve()
 
-    database_raw = Path(str(raw.get("database_path") or "data/paper_observer.db"))
-    database_path = (
-        database_raw if database_raw.is_absolute() else (Path.cwd() / database_raw).resolve()
-    )
-
     fetch_concurrency = int(raw.get("fetch_concurrency", 8))
     if not isinstance(fetch_concurrency, int) or isinstance(fetch_concurrency, bool):
         raise ValueError("fetch_concurrency must be an int from 1 to 10")
@@ -314,6 +313,31 @@ def load_config(path: Path | str) -> AppConfig:
         raise ValueError("fetch_concurrency must be an int from 1 to 10")
 
     live_trading, api_key, api_secret, leverage, margin_type = _load_trading(raw)
+    load_dotenv(Path(__file__).resolve().parents[3] / ".env.postgres")
+    database_env = (
+        "PAPER_OBSERVER_LIVE_DATABASE_URL"
+        if live_trading
+        else "PAPER_OBSERVER_DATABASE_URL"
+    )
+    database_url = os.getenv(database_env, "").strip()
+    _validate_database_url(database_url, database_env)
+    if live_trading:
+        paper_url = os.getenv("PAPER_OBSERVER_DATABASE_URL", "").strip()
+        if paper_url and _database_identity(paper_url) == _database_identity(database_url):
+            raise ValueError("paper and live PostgreSQL databases must be isolated")
+    lock_raw = Path(
+        str(
+            raw.get("scheduler_lock_path")
+            or (
+                "data/paper_observer.live.scheduler.lock"
+                if live_trading
+                else "data/paper_observer.scheduler.lock"
+            )
+        )
+    )
+    scheduler_lock_path = (
+        lock_raw if lock_raw.is_absolute() else (Path.cwd() / lock_raw).resolve()
+    )
     notify = _load_notify(raw.get("notify") or {})
 
     max_open_raw = raw.get("max_open_per_side", 0)
@@ -337,6 +361,21 @@ def load_config(path: Path | str) -> AppConfig:
         or hot_refresh < 60
     ):
         raise ValueError("hot_symbols_refresh_seconds must be an int >= 60")
+    if live_trading:
+        if hot_top != 0:
+            raise ValueError("hot_symbols_top must be 0 when live_trading is true")
+        if max_open_raw <= 0:
+            raise ValueError(
+                "max_open_per_side must be positive when live_trading is true"
+            )
+        if not symbols:
+            raise ValueError("symbols must not be empty when live_trading is true")
+        if leverage != 1:
+            raise ValueError("leverage must be 1 when live_trading is true")
+        if margin_type != "ISOLATED":
+            raise ValueError("margin_type must be ISOLATED when live_trading is true")
+        if not (notify.telegram_bot_token or notify.lark_webhook_url):
+            raise ValueError("notify is required when live_trading is true")
 
     return AppConfig(
         symbols=list(symbols),
@@ -347,7 +386,8 @@ def load_config(path: Path | str) -> AppConfig:
         fetch_concurrency=fetch_concurrency,
         bind_host=bind_host,
         bind_port=_require_positive_int(int(raw.get("bind_port", 8765)), "bind_port"),
-        database_path=database_path,
+        database_url=database_url,
+        scheduler_lock_path=scheduler_lock_path,
         rules_path=rules_path,
         rules=load_rules(rules_path),
         buy_quote_usdt=_require_positive_decimal(
@@ -363,6 +403,19 @@ def load_config(path: Path | str) -> AppConfig:
         hot_symbols_refresh_seconds=hot_refresh,
         notify=notify,
     )
+
+
+def _validate_database_url(value: str, env_name: str) -> None:
+    parsed = urlsplit(value)
+    if parsed.scheme not in {"postgresql", "postgres"} or not parsed.path.strip("/"):
+        raise ValueError(f"{env_name} must be a PostgreSQL URL")
+    if parsed.hostname != "127.0.0.1":
+        raise ValueError(f"{env_name} must use 127.0.0.1")
+
+
+def _database_identity(value: str) -> tuple[str | None, int | None, str, str]:
+    parsed = urlsplit(value)
+    return parsed.hostname, parsed.port, parsed.path.rstrip("/"), parsed.query
 
 
 def _load_notify(raw: Any) -> NotifyConfig:

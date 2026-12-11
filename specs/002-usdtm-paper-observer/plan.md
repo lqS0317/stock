@@ -9,7 +9,7 @@
 
 Build a personal local observer that polls Binance public USDT-M perpetual 15-minute
 klines, drops the forming candle, detects box-breakout and higher-high pullback
-structures with pure functions, persists immutable simulated buys in SQLite, computes
+structures with pure functions, persists immutable simulated buys in PostgreSQL, computes
 post-entry floating metrics from closed candles only, and serves a read-only Flask +
 Jinja page bound to `127.0.0.1`. No trading keys, order endpoints, sells, or WebSocket
 in v1. Pattern parameters are versioned; historical buys are never rewritten.
@@ -18,7 +18,7 @@ in v1. Pattern parameters are versioned; historical buys are never rewritten.
 
 **Language/Version**: Python 3.11+  
 **Primary Dependencies**: Flask, Jinja2, requests (or urllib), PyYAML; pinned in `requirements.txt`  
-**Storage**: SQLite only (local file under `data/`)  
+**Storage**: Local PostgreSQL 17 in Docker, with isolated paper/live/test databases
 **Testing**: pytest + offline candle fixtures under `tests/fixtures/`  
 **Target Platform**: Local macOS/Linux developer machine  
 **Project Type**: Single-project local service (scheduler + read-only web page)  
@@ -34,7 +34,7 @@ in v1. Pattern parameters are versioned; historical buys are never rewritten.
 - **Public market data only**: PASS — Binance USDT-M public REST klines only; no trading API key, order endpoint, broker SDK, or WebSocket.
 - **Closed-candle validity**: PASS — market layer drops the forming candle; patterns and metrics use closed bars only.
 - **Pattern rules**: PASS — both box breakout (buy at breakout close with volume expansion) and higher-high (confirm on prior swing-high break; buy only inside projected ±1%).
-- **Simulated entry persistence**: PASS — SQLite journal stores symbol, pattern tag, buy price, optional projected price, entry time, rule version; web shows floating change, max gain, max drawdown, hold duration.
+- **Simulated entry persistence**: PASS — PostgreSQL journal stores symbol, pattern tag, buy price, optional projected price, entry time, rule version; web shows floating change, max gain, max drawdown, hold duration.
 - **v1 no-exit scope**: PASS — no sell / TP / SL / manual close tables or flows.
 - **Config and rule versioning**: PASS — YAML (or equivalent) versioned rule set; each buy stores `rule_version` at creation; inserts only, no historical rewrite.
 - **Offline-testable core logic**: PASS — TDD for pattern detection, swing extraction, projected entry, metrics; fixtures cover normal, missing bars, exact box-high boundary, ±1% band edges; no live exchange required.
@@ -87,7 +87,7 @@ src/paper_observer/
 ├── journal/
 │   ├── __init__.py
 │   ├── models.py
-│   ├── store.py                # SQLite 不可变写入；每符号一笔 open
+│   ├── store.py                # psycopg 参数化写入；每符号每方向一笔 open
 │   └── schema.sql
 ├── metrics/
 │   ├── __init__.py
@@ -117,8 +117,8 @@ tests/
 └── integration/
     └── test_pipeline_offline.py
 
-data/
-└── .gitkeep                    # 运行时 SQLite 文件（不提交密钥；DB 可本地生成）
+docker/postgres/init/
+└── 01-create-databases.sql     # 初始化隔离的实盘与测试数据库
 
 requirements.txt
 README.md

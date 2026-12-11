@@ -5,6 +5,7 @@ from __future__ import annotations
 from flask import Flask
 
 from paper_observer.config.loader import AppConfig
+from paper_observer.journal import store
 from paper_observer.observation.views import render_entries_page
 
 
@@ -15,6 +16,11 @@ def assert_localhost(host: str) -> None:
 
 
 def create_app(config: AppConfig, *, testing: bool = False) -> Flask:
+    conn = store.connect(config.database_url)
+    try:
+        store.init_db(conn)
+    finally:
+        conn.close()
     app = Flask(__name__)
     app.config["PAPER_OBSERVER_CONFIG"] = config
     app.config["TESTING"] = testing

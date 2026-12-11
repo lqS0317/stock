@@ -17,7 +17,8 @@ request_delay_ms: 200
 bind_host: 127.0.0.1
 bind_port: 8765
 
-database_path: data/paper_observer.db
+# 数据库 URL 从本机 .env.postgres 读取；模拟盘与实盘使用独立 PostgreSQL 数据库。
+scheduler_lock_path: data/paper_observer.scheduler.lock
 rules_path: config/rules/v3.yaml
 
 # 每笔买入使用的 USDT 金额。

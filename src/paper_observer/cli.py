@@ -51,8 +51,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "schedule":
         from paper_observer.scheduler.runner import schedule_loop
+        from paper_observer.scheduler.lock import SchedulerLock
 
-        schedule_loop(config)
+        try:
+            with SchedulerLock(config.scheduler_lock_path):
+                schedule_loop(config)
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 4
         return 0
 
     if args.command == "serve":

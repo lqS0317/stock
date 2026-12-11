@@ -31,8 +31,14 @@ logger = logging.getLogger("paper_observer.observation")
 def render_entries_page() -> str:
     """涨跌幅用当前成交价相对买入价计算。最高涨幅和最大回撤仍来自已收盘 K 线。"""
     config = current_app.config["PAPER_OBSERVER_CONFIG"]
-    conn = store.connect(config.database_path)
-    store.init_db(conn)
+    conn = store.connect(config.database_url)
+    try:
+        return _render_entries_page(config, conn)
+    finally:
+        conn.close()
+
+
+def _render_entries_page(config, conn) -> str:
     buys = store.list_buys(conn)
     saved = store.list_buy_metrics(conn)
     prices = _last_prices()
@@ -91,24 +97,21 @@ def render_entries_page() -> str:
         "refreshed_at": None,
     }
     template = _TEMPLATE_PATH.read_text(encoding="utf-8")
-    try:
-        return render_template_string(
-            template,
-            open_rows=open_rows,
-            stop_rows=stop_rows,
-            take_rows=take_rows,
-            open_pnl=_format_pnl(_sum_pnl(open_rows, default_quote)),
-            stop_pnl=_format_pnl(_sum_pnl(stop_rows, default_quote)),
-            take_pnl=_format_pnl(_sum_pnl(take_rows, default_quote)),
-            manual_symbols=universe["manual_symbols"],
-            hot_symbols=universe["hot_symbols"],
-            scan_count=len(universe["scan_symbols"]),
-            universe_refreshed_at=_format_entry_time(universe["refreshed_at"])
-            if universe.get("refreshed_at")
-            else _MISSING,
-        )
-    finally:
-        conn.close()
+    return render_template_string(
+        template,
+        open_rows=open_rows,
+        stop_rows=stop_rows,
+        take_rows=take_rows,
+        open_pnl=_format_pnl(_sum_pnl(open_rows, default_quote)),
+        stop_pnl=_format_pnl(_sum_pnl(stop_rows, default_quote)),
+        take_pnl=_format_pnl(_sum_pnl(take_rows, default_quote)),
+        manual_symbols=universe["manual_symbols"],
+        hot_symbols=universe["hot_symbols"],
+        scan_count=len(universe["scan_symbols"]),
+        universe_refreshed_at=_format_entry_time(universe["refreshed_at"])
+        if universe.get("refreshed_at")
+        else _MISSING,
+    )
 
 
 def _sum_pnl(rows: list[dict[str, str]], default_quote: Decimal) -> Decimal:

@@ -83,51 +83,30 @@ def test_close_equal_to_protective_price_does_not_sell(tmp_path: Path):
     assert store.get_open_buy(conn, "BTCUSDT") is not None
 
 
-def test_old_schema_can_record_a_sell(tmp_path: Path):
-    conn = store.connect(tmp_path / "old.db")
-    conn.execute(
-        """
-        CREATE TABLE simulated_buys (
-          id INTEGER PRIMARY KEY,
-          symbol TEXT NOT NULL,
-          pattern_tag TEXT NOT NULL,
-          buy_price TEXT NOT NULL,
-          projected_price TEXT,
-          entry_time TEXT NOT NULL,
-          rule_version TEXT NOT NULL,
-          status TEXT NOT NULL CHECK (status = 'open'),
-          created_at TEXT NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
-        INSERT INTO simulated_buys (
-          id, symbol, pattern_tag, buy_price, projected_price,
-          entry_time, rule_version, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)
-        """,
-        (
-            1,
-            "BTCUSDT",
-            "box_breakout",
-            "101.50",
-            None,
-            "2026-01-01T00:14:59.999000+00:00",
-            "v1",
-            "2026-01-01T00:15:00+00:00",
+def test_postgres_schema_init_is_idempotent_and_can_record_a_sell(tmp_path: Path):
+    conn = store.connect(tmp_path / "postgres.db")
+    store.init_db(conn)
+    store.init_db(conn)
+    buy = store.insert_simulated_buy(
+        conn,
+        PatternSignal(
+            symbol="BTCUSDT",
+            pattern_tag=PatternTag.BOX_BREAKOUT,
+            buy_price=Decimal("101.50"),
+            projected_price=None,
+            signal_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            rule_version="v1",
         ),
     )
-    conn.commit()
-    store.init_db(conn)
-    store.update_protective_price(conn, 1, Decimal("99.50"))
+    assert buy is not None
+    store.update_protective_price(conn, buy.id, Decimal("99.50"))
     store.close_simulated_buy(
         conn,
-        1,
+        buy.id,
         sell_price=Decimal("99.00"),
         sell_time=datetime(2026, 1, 1, 0, 30, tzinfo=timezone.utc),
     )
-    sold = store.get_buy_by_id(conn, 1)
+    sold = store.get_buy_by_id(conn, buy.id)
     assert sold is not None
     assert sold.status == "closed"
     assert sold.protective_price == Decimal("99.50")

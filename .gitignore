@@ -16,6 +16,7 @@ Thumbs.db
 config/local.yaml
 data/*.db
 data/*.db-*
+data/*.lock
 *.log
 .idea/
 .vscode/

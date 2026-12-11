@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from typing import Callable
 
 from paper_observer.config.loader import AppConfig
 from paper_observer.journal import store as journal_store
@@ -225,8 +226,9 @@ def process_symbol_candles(
                     conn, signal, protective_price=initial_protection
                 )
             except Exception as exc:
-                logger.error("live open failed %s: %s", signal.symbol, exc)
-                _notify(notifier, f"live open failed {signal.symbol}: {exc}")
+                error_name = type(exc).__name__
+                logger.error("live open failed %s: %s", signal.symbol, error_name)
+                _notify(notifier, f"live open failed {signal.symbol}: {error_name}")
                 continue
             if opened is None:
                 _notify(
@@ -349,10 +351,11 @@ def _maybe_sell(
                 live.sync_stop(conn, buy, level)
                 buy = journal_store.get_buy_by_id(conn, buy.id) or buy
             except Exception as exc:
-                logger.error("live stop sync failed %s: %s", buy.symbol, exc)
+                error_name = type(exc).__name__
+                logger.error("live stop sync failed %s: %s", buy.symbol, error_name)
                 _notify(
                     notifier,
-                    f"live stop sync failed {buy.symbol}: {exc}",
+                    f"live stop sync failed {buy.symbol}: {error_name}",
                 )
         return False
 
@@ -399,8 +402,32 @@ def run_once(
     hot_cache: HotUniverseCache | None = None,
 ) -> int:
     """执行一轮检测；返回新插入笔数。"""
-    conn = journal_store.connect(config.database_path)
-    journal_store.init_db(conn)
+    conn = journal_store.connect(config.database_url)
+    try:
+        journal_store.init_db(conn)
+        return _run_once_connected(
+            conn,
+            config,
+            fixtures_dir=fixtures_dir,
+            client=client,
+            live=live,
+            notifier=notifier,
+            hot_cache=hot_cache,
+        )
+    finally:
+        conn.close()
+
+
+def _run_once_connected(
+    conn,
+    config: AppConfig,
+    *,
+    fixtures_dir: Path | None = None,
+    client: BinanceUMPublicClient | None = None,
+    live: LiveExecutor | None = None,
+    notifier: Notifier | None = None,
+    hot_cache: HotUniverseCache | None = None,
+) -> int:
     total = 0
     executor = live
     alerts = notifier if notifier is not None else _build_notifier(config)
@@ -415,6 +442,9 @@ def run_once(
             config,
         )
         logger.warning("live_trading enabled on mainnet: real orders will be sent")
+    if executor is not None and not executor.reconcile_before_scan(conn):
+        logger.error("skip live scan: exchange/local reconciliation failed")
+        return 0
 
     if fixtures_dir is not None:
         for path in sorted(Path(fixtures_dir).glob("*.json")):
@@ -433,7 +463,6 @@ def run_once(
                     notifier=alerts,
                 )
             )
-        conn.close()
         return total
 
     um = client or BinanceUMPublicClient()
@@ -454,7 +483,6 @@ def run_once(
     )
     if not symbols:
         logger.info("skip scan: no manual symbols and hot universe empty")
-        conn.close()
         return total
     logger.info(
         "scanning %s USDT-M perpetuals (manual=%s hot=%s) concurrency %s",
@@ -466,7 +494,6 @@ def run_once(
     total += _scan_symbols(
         conn, config, um, symbols, live=executor, notifier=alerts
     )
-    conn.close()
     return total
 
 
@@ -562,9 +589,25 @@ def _scan_symbols(
     return total
 
 
-def schedule_loop(config: AppConfig) -> None:
+def schedule_loop(
+    config: AppConfig,
+    *,
+    run_cycle: Callable[[AppConfig], int | None] | None = None,
+    sleeper: Callable[[float], None] | None = None,
+) -> None:
     """按配置间隔轮询。"""
-    hot_cache = HotUniverseCache()
+    delay = sleeper if sleeper is not None else time.sleep
+    if run_cycle is None:
+        hot_cache = HotUniverseCache()
+
+        def cycle(current: AppConfig) -> int:
+            return run_once(current, hot_cache=hot_cache)
+    else:
+        cycle = run_cycle
     while True:
-        run_once(config, hot_cache=hot_cache)
-        time.sleep(config.poll_interval_seconds)
+        try:
+            cycle(config)
+        except Exception as exc:
+            # 不记录异常文本，避免 requests 把带签名 URL 写入日志。
+            logger.error("schedule cycle failed: %s", type(exc).__name__)
+        delay(config.poll_interval_seconds)

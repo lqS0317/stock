@@ -7,6 +7,7 @@ import hmac
 import logging
 import re
 import time
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Callable
 from urllib.parse import urlencode
@@ -24,11 +25,22 @@ _MAX_RATE_LIMIT_ATTEMPTS = 3
 _MAX_RETRY_AFTER_SECONDS = 120.0
 
 
+class AmbiguousOrderResult(RuntimeError):
+    """请求已发送，但响应无法证明订单是否成功。"""
+
+
 class SymbolFilters:
     def __init__(self, *, tick_size: Decimal, step_size: Decimal, min_qty: Decimal) -> None:
         self.tick_size = tick_size
         self.step_size = step_size
         self.min_qty = min_qty
+
+
+@dataclass(frozen=True)
+class ExchangePosition:
+    symbol: str
+    side: PatternSide
+    quantity: Decimal
 
 
 class BinanceUMTradingClient:
@@ -53,7 +65,7 @@ class BinanceUMTradingClient:
         self.session = session or requests.Session()
         self.timeout = timeout
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
-        self._sleep = sleeper or time.sleep
+        self._sleep = sleeper if sleeper is not None else time.sleep
         self._filters: dict[str, SymbolFilters] = {}
         self._hedge_mode: bool | None = None
 
@@ -131,6 +143,7 @@ class BinanceUMTradingClient:
         side: PatternSide,
         quote_usdt: Decimal,
         ref_price: Decimal,
+        client_order_id: str,
     ) -> tuple[str, Decimal, Decimal]:
         """市价开仓。返回 (order_id, avg_price, qty)。"""
         filters = self.get_filters(symbol)
@@ -145,18 +158,46 @@ class BinanceUMTradingClient:
             "side": "BUY" if side == PatternSide.LONG else "SELL",
             "type": "MARKET",
             "quantity": _decimal_str(qty),
+            "newClientOrderId": client_order_id,
+            "newOrderRespType": "RESULT",
         }
         if self.is_hedge_mode():
             params["positionSide"] = "LONG" if side == PatternSide.LONG else "SHORT"
-        payload = self._signed_request("POST", "/fapi/v1/order", params)
+        try:
+            payload = self._signed_request("POST", "/fapi/v1/order", params)
+            return self.parse_market_fill(payload)
+        except ValueError as exc:
+            raise AmbiguousOrderResult("market entry result is ambiguous") from exc
+
+    @staticmethod
+    def parse_market_fill(payload: Any) -> tuple[str, Decimal, Decimal]:
+        """只接受已完全成交的市价单，拒绝用参考价伪造成交结果。"""
+        if not isinstance(payload, dict) or payload.get("status") != "FILLED":
+            raise ValueError("market entry fill not confirmed")
         order_id = str(payload.get("orderId") or "")
-        avg = Decimal(str(payload.get("avgPrice") or ref_price))
+        avg = Decimal(str(payload.get("avgPrice") or "0"))
+        filled = Decimal(str(payload.get("executedQty") or "0"))
+        if avg <= 0 and filled > 0:
+            quote = Decimal(str(payload.get("cumQuote") or "0"))
+            if quote > 0:
+                avg = quote / filled
         if avg <= 0:
-            avg = ref_price
-        filled = Decimal(str(payload.get("executedQty") or qty))
+            raise ValueError("market entry average price missing")
         if not order_id or filled <= 0:
             raise ValueError("market entry failed")
         return order_id, avg, filled
+
+    def query_order(self, *, symbol: str, client_order_id: str) -> dict[str, Any]:
+        """按客户端 ID 查询普通订单，用于开仓超时后的幂等确认。"""
+        self._validate_symbol(symbol)
+        payload = self._signed_request(
+            "GET",
+            "/fapi/v1/order",
+            {"symbol": symbol, "origClientOrderId": client_order_id},
+        )
+        if not isinstance(payload, dict) or not payload.get("orderId"):
+            raise ValueError("order query returned invalid payload")
+        return payload
 
     def place_market_exit(
         self, *, symbol: str, side: PatternSide, quantity: Decimal
@@ -187,38 +228,46 @@ class BinanceUMTradingClient:
         side: PatternSide,
         stop_price: Decimal,
         quantity: Decimal,
+        client_algo_id: str | None = None,
     ) -> str:
-        """挂保护止损。多头卖出止损，空头买入止损。"""
+        """通过 Algo 条件单挂保护止损。多头卖出，空头买入。"""
         filters = self.get_filters(symbol)
         px = quantize_to_step(stop_price, filters.tick_size)
         qty = quantize_to_step(quantity, filters.step_size)
         if px <= 0 or qty <= 0:
             raise ValueError("invalid stop price or quantity")
         params: dict[str, Any] = {
+            "algoType": "CONDITIONAL",
             "symbol": symbol,
             "side": "SELL" if side == PatternSide.LONG else "BUY",
             "type": "STOP_MARKET",
-            "stopPrice": _decimal_str(px),
+            "price": _decimal_str(px),
             "quantity": _decimal_str(qty),
             "reduceOnly": "true",
             "workingType": "MARK_PRICE",
-            "timeInForce": "GTC",
         }
+        if client_algo_id:
+            params["clientAlgoId"] = client_algo_id
         if self.is_hedge_mode():
             params["positionSide"] = "LONG" if side == PatternSide.LONG else "SHORT"
             params.pop("reduceOnly", None)
-        payload = self._signed_request("POST", "/fapi/v1/order", params)
-        order_id = str(payload.get("orderId") or "")
-        if not order_id:
-            raise ValueError("stop order missing id")
-        return order_id
+        try:
+            payload = self._signed_request("POST", "/fapi/v1/algoOrder", params)
+        except ValueError as exc:
+            raise AmbiguousOrderResult("stop algo result is ambiguous") from exc
+        if not isinstance(payload, dict):
+            raise AmbiguousOrderResult("stop algo result is not an object")
+        algo_id = str(payload.get("algoId") or "")
+        if not algo_id or str(payload.get("algoStatus") or "") != "NEW":
+            raise AmbiguousOrderResult("stop algo order is not confirmed active")
+        return algo_id
 
     def cancel_order(self, *, symbol: str, order_id: str) -> None:
         try:
             self._signed_request(
                 "DELETE",
-                "/fapi/v1/order",
-                {"symbol": symbol, "orderId": order_id},
+                "/fapi/v1/algoOrder",
+                {"algoId": order_id},
             )
         except requests.HTTPError as exc:
             body = _safe_error_body(exc.response)
@@ -227,6 +276,32 @@ class BinanceUMTradingClient:
                 logger.info("stop order already gone symbol=%s", symbol)
                 return
             raise
+
+    def query_algo_order(
+        self,
+        *,
+        client_algo_id: str | None = None,
+        algo_id: str | None = None,
+    ) -> dict[str, Any]:
+        """按客户端幂等 ID 或交易所 ID 查询条件单。"""
+        if bool(client_algo_id) == bool(algo_id):
+            raise ValueError("exactly one algo order id is required")
+        params = (
+            {"clientAlgoId": client_algo_id}
+            if client_algo_id
+            else {"algoId": algo_id}
+        )
+        payload = self._signed_request("GET", "/fapi/v1/algoOrder", params)
+        if not isinstance(payload, dict) or not payload.get("algoId"):
+            raise ValueError("algo order query returned invalid payload")
+        return payload
+
+    def list_open_algo_orders(self) -> list[dict[str, Any]]:
+        """列出交易所当前全部未完成条件单，用于发现崩溃窗口产生的孤儿单。"""
+        payload = self._signed_request("GET", "/fapi/v1/openAlgoOrders", {})
+        if not isinstance(payload, list):
+            raise ValueError("open algo orders payload invalid")
+        return [item for item in payload if isinstance(item, dict)]
 
     def replace_stop(
         self,
@@ -237,14 +312,15 @@ class BinanceUMTradingClient:
         quantity: Decimal,
         previous_order_id: str | None,
     ) -> str:
-        if previous_order_id:
-            self.cancel_order(symbol=symbol, order_id=previous_order_id)
-        return self.place_stop_market(
+        new_id = self.place_stop_market(
             symbol=symbol,
             side=side,
             stop_price=stop_price,
             quantity=quantity,
         )
+        if previous_order_id:
+            self.cancel_order(symbol=symbol, order_id=previous_order_id)
+        return new_id
 
     def position_amount(self, *, symbol: str, side: PatternSide) -> Decimal:
         rows = self._signed_request("GET", "/fapi/v2/positionRisk", {"symbol": symbol})
@@ -269,6 +345,40 @@ class BinanceUMTradingClient:
             return abs(amt)
         raise ValueError("positionRisk missing requested position")
 
+    def list_open_positions(self) -> list[ExchangePosition]:
+        """列出所有非零仓位并统一为多/空方向和正数量。"""
+        hedge = self.is_hedge_mode()
+        rows = self._signed_request("GET", "/fapi/v2/positionRisk", {})
+        if not isinstance(rows, list):
+            raise ValueError("positionRisk payload invalid")
+        out: list[ExchangePosition] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            symbol = str(row.get("symbol") or "")
+            if _SYMBOL_RE.fullmatch(symbol) is None:
+                raise ValueError("positionRisk contains invalid symbol")
+            amount = Decimal(str(row.get("positionAmt") or "0"))
+            if not amount.is_finite():
+                raise ValueError("invalid position amount")
+            if amount == 0:
+                continue
+            if hedge:
+                raw_side = str(row.get("positionSide") or "")
+                if raw_side not in {"LONG", "SHORT"}:
+                    raise ValueError("invalid hedge position side")
+                side = PatternSide(raw_side.lower())
+            else:
+                side = PatternSide.LONG if amount > 0 else PatternSide.SHORT
+            out.append(
+                ExchangePosition(
+                    symbol=symbol,
+                    side=side,
+                    quantity=abs(amount),
+                )
+            )
+        return out
+
     def _signed_request(self, method: str, path: str, params: dict[str, Any]) -> Any:
         payload = dict(params)
         payload["timestamp"] = self._clock_ms()
@@ -282,14 +392,26 @@ class BinanceUMTradingClient:
         signed_query = f"{query}&signature={signature}"
         url = f"{self.base_url}{path}?{signed_query}"
         headers = {"X-MBX-APIKEY": self._api_key}
-        for attempt in range(_MAX_RATE_LIMIT_ATTEMPTS):
+        # Algo 创建由上层按 clientAlgoId 查询后重试，避免两层重试叠加。
+        idempotent_order_post = (
+            method == "POST"
+            and path == "/fapi/v1/order"
+            and bool(payload.get("newClientOrderId"))
+        )
+        immediate_order_post = (
+            method == "POST" and path == "/fapi/v1/algoOrder"
+        ) or idempotent_order_post
+        attempts = 1 if immediate_order_post else _MAX_RATE_LIMIT_ATTEMPTS
+        for attempt in range(attempts):
             resp = self.session.request(method, url, headers=headers, timeout=self.timeout)
             status = resp.status_code
             if type(status) is int and status in (429, 418):
-                delay = min(_retry_after_seconds(resp), _MAX_RETRY_AFTER_SECONDS)
                 logger.warning("binance trading rate limit status=%s", status)
+                if immediate_order_post:
+                    resp.raise_for_status()
+                delay = min(_retry_after_seconds(resp), _MAX_RETRY_AFTER_SECONDS)
                 self._sleep(delay)
-                if status == 418 or attempt == _MAX_RATE_LIMIT_ATTEMPTS - 1:
+                if status == 418 or attempt == attempts - 1:
                     resp.raise_for_status()
                 continue
             if status >= 400:

@@ -50,7 +50,7 @@ tests first, verify they fail, then implement. Do not modify `specs/001-a-share-
 - [x] T011 [P] Define `ClosedCandle` dataclass/model in `src/paper_observer/market/models.py`
 - [x] T012 [P] Define `PatternSignal` / pattern tag types in `src/paper_observer/patterns/types.py`
 - [x] T013 [P] Define `SimulatedBuy` model in `src/paper_observer/journal/models.py`
-- [x] T014 Write SQLite schema for immutable simulated buys in `src/paper_observer/journal/schema.sql`
+- [x] T014 Write PostgreSQL schema for simulated buys in `src/paper_observer/journal/schema.sql`
 - [x] T015 Implement parameterized connect/init helpers in `src/paper_observer/journal/store.py` (no string-built SQL values)
 - [x] T016 [P] Implement drop-forming-candle + missing-bar fail-closed helpers in `src/paper_observer/market/poller.py`
 - [x] T017 [P] Implement public REST klines client (no API key) in `src/paper_observer/market/binance_um.py`
@@ -224,7 +224,7 @@ Task: "Write failing higher-high unit tests in tests/unit/patterns/test_higher_h
 2. Complete Phase 2: Foundational
 3. Complete Phase 3: US1 (box breakout → journal)
 4. **STOP and VALIDATE** with offline fixtures / `run-once --fixtures-dir`
-5. Demo via SQLite rows (page can wait for US3)
+5. Demo via PostgreSQL rows (page can wait for US3)
 
 ### Incremental Delivery
 

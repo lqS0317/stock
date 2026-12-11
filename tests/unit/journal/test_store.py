@@ -2,6 +2,9 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
+from psycopg import errors
+
 from paper_observer.journal import store
 from paper_observer.patterns.types import PatternSide, PatternSignal, PatternTag
 
@@ -166,8 +169,8 @@ def test_metrics_update_does_not_rewrite_buy(tmp_path: Path):
     assert again is not None
     assert again.buy_price == Decimal("101.5")
     saved = store.list_buy_metrics(conn)[buy.id]
-    assert saved["floating_change_pct"] == "3.0000"
-    assert saved["max_drawdown_pct"] == "-1.0000"
+    assert saved["floating_change_pct"] == Decimal("3.0000")
+    assert saved["max_drawdown_pct"] == Decimal("-1.0000")
 
 
 def test_allows_open_long_and_short_on_same_symbol(tmp_path: Path):
@@ -204,3 +207,19 @@ def test_same_side_still_rejects_second_open(tmp_path: Path):
         side=PatternSide.LONG,
     )
     assert store.insert_simulated_buy(conn, again) is None
+
+
+def test_failed_statement_does_not_poison_connection(tmp_path: Path):
+    conn = store.connect(tmp_path / "recovery.db")
+    store.init_db(conn)
+    with pytest.raises(errors.UndefinedTable):
+        conn.execute("SELECT * FROM table_that_does_not_exist")
+    assert store.insert_simulated_buy(conn, _signal()) is not None
+
+
+def test_unique_open_constraint_applies_across_connections(tmp_path: Path):
+    first_conn = store.connect(tmp_path / "first.db")
+    second_conn = store.connect(tmp_path / "second.db")
+    store.init_db(first_conn)
+    assert store.insert_simulated_buy(first_conn, _signal()) is not None
+    assert store.insert_simulated_buy(second_conn, _signal()) is None

@@ -5,8 +5,12 @@ from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+import requests
 
-from paper_observer.market.trading_client import BinanceUMTradingClient
+from paper_observer.market.trading_client import (
+    AmbiguousOrderResult,
+    BinanceUMTradingClient,
+)
 from paper_observer.patterns.types import PatternSide
 
 
@@ -41,7 +45,7 @@ def test_signed_request_uses_hmac_and_api_key_header():
     assert "secret" not in args[1]
 
 
-def test_replace_stop_cancels_previous_then_places_new():
+def test_replace_stop_places_new_algo_before_cancelling_previous():
     session = MagicMock()
 
     def request(method, url, headers=None, timeout=None):
@@ -51,9 +55,9 @@ def test_replace_stop_cancels_previous_then_places_new():
         if "positionSide/dual" in url:
             resp.json.return_value = {"dualSidePosition": False}
         elif method == "DELETE":
-            resp.json.return_value = {"orderId": 1}
-        elif method == "POST" and "order" in url:
-            resp.json.return_value = {"orderId": 99}
+            resp.json.return_value = {"algoId": 55, "code": "200"}
+        elif method == "POST" and "algoOrder" in url:
+            resp.json.return_value = {"algoId": 99, "algoStatus": "NEW"}
         else:
             resp.json.return_value = {}
         return resp
@@ -87,9 +91,168 @@ def test_replace_stop_cancels_previous_then_places_new():
         previous_order_id="55",
     )
     assert order_id == "99"
-    methods = [c.args[0] for c in session.request.call_args_list]
-    assert "DELETE" in methods
-    assert methods.count("POST") >= 1
+    calls = session.request.call_args_list
+    methods = [c.args[0] for c in calls]
+    assert methods == ["GET", "POST", "DELETE"]
+    post_url = urlparse(calls[1].args[1])
+    assert post_url.path.endswith("/fapi/v1/algoOrder")
+    post_params = parse_qs(post_url.query)
+    assert post_params["algoType"] == ["CONDITIONAL"]
+    assert post_params["type"] == ["STOP_MARKET"]
+    assert post_params["price"] == ["100.12"]
+    assert "stopPrice" not in post_params
+    delete_url = urlparse(calls[2].args[1])
+    assert delete_url.path.endswith("/fapi/v1/algoOrder")
+    assert parse_qs(delete_url.query)["algoId"] == ["55"]
+
+
+def test_market_entry_uses_idempotent_client_id_and_requires_filled_result():
+    session = MagicMock()
+    client = BinanceUMTradingClient(
+        api_key="mock",
+        api_secret="mock",
+        session=session,
+    )
+    client._hedge_mode = False
+    client.get_filters = MagicMock(
+        return_value=type(
+            "Filters",
+            (),
+            {
+                "step_size": Decimal("0.001"),
+                "min_qty": Decimal("0.001"),
+            },
+        )()
+    )
+    response = session.request.return_value
+    response.status_code = 200
+    response.json.return_value = {
+        "orderId": 123,
+        "status": "FILLED",
+        "avgPrice": "100.5",
+        "executedQty": "1",
+    }
+
+    result = client.place_market_entry(
+        symbol="BTCUSDT",
+        side=PatternSide.LONG,
+        quote_usdt=Decimal("100"),
+        ref_price=Decimal("100"),
+        client_order_id="po-en-test",
+    )
+
+    assert result == ("123", Decimal("100.5"), Decimal("1"))
+    _, url = session.request.call_args.args
+    params = parse_qs(urlparse(url).query)
+    assert params["newClientOrderId"] == ["po-en-test"]
+    assert params["newOrderRespType"] == ["RESULT"]
+
+
+def test_market_entry_malformed_success_response_is_ambiguous():
+    session = MagicMock()
+    client = BinanceUMTradingClient(
+        api_key="mock",
+        api_secret="mock",
+        session=session,
+    )
+    client._hedge_mode = False
+    client.get_filters = MagicMock(
+        return_value=type(
+            "Filters",
+            (),
+            {
+                "step_size": Decimal("0.001"),
+                "min_qty": Decimal("0.001"),
+            },
+        )()
+    )
+    response = session.request.return_value
+    response.status_code = 200
+    response.json.return_value = {}
+
+    with pytest.raises(AmbiguousOrderResult):
+        client.place_market_entry(
+            symbol="BTCUSDT",
+            side=PatternSide.LONG,
+            quote_usdt=Decimal("100"),
+            ref_price=Decimal("100"),
+            client_order_id="po-en-test",
+        )
+
+
+def test_query_market_order_uses_original_client_id():
+    session = MagicMock()
+    response = session.request.return_value
+    response.status_code = 200
+    response.json.return_value = {
+        "orderId": 123,
+        "status": "FILLED",
+        "avgPrice": "100",
+        "executedQty": "1",
+    }
+    client = BinanceUMTradingClient(
+        api_key="mock",
+        api_secret="mock",
+        session=session,
+    )
+
+    payload = client.query_order(
+        symbol="BTCUSDT",
+        client_order_id="po-en-test",
+    )
+
+    assert payload["orderId"] == 123
+    method, url = session.request.call_args.args
+    assert method == "GET"
+    params = parse_qs(urlparse(url).query)
+    assert params["origClientOrderId"] == ["po-en-test"]
+
+
+def test_list_open_positions_normalizes_one_way_sides():
+    client = BinanceUMTradingClient(
+        api_key="mock",
+        api_secret="mock",
+        session=MagicMock(),
+    )
+    client._hedge_mode = False
+    client._signed_request = MagicMock(
+        return_value=[
+            {"symbol": "BTCUSDT", "positionSide": "BOTH", "positionAmt": "0.5"},
+            {"symbol": "ETHUSDT", "positionSide": "BOTH", "positionAmt": "-2"},
+            {"symbol": "SOLUSDT", "positionSide": "BOTH", "positionAmt": "0"},
+        ]
+    )
+
+    positions = client.list_open_positions()
+
+    assert [(p.symbol, p.side, p.quantity) for p in positions] == [
+        ("BTCUSDT", PatternSide.LONG, Decimal("0.5")),
+        ("ETHUSDT", PatternSide.SHORT, Decimal("2")),
+    ]
+
+
+def test_list_open_algo_orders_uses_exchange_wide_endpoint():
+    client = BinanceUMTradingClient(
+        api_key="mock",
+        api_secret="mock",
+        session=MagicMock(),
+    )
+    client._signed_request = MagicMock(
+        return_value=[
+            {
+                "algoId": 22,
+                "clientAlgoId": "po-sl-test",
+                "algoStatus": "NEW",
+            }
+        ]
+    )
+
+    rows = client.list_open_algo_orders()
+
+    assert rows[0]["algoId"] == 22
+    client._signed_request.assert_called_once_with(
+        "GET", "/fapi/v1/openAlgoOrders", {}
+    )
 
 
 @pytest.mark.parametrize("side", [PatternSide.LONG, PatternSide.SHORT])
@@ -121,3 +284,28 @@ def test_absent_or_malformed_position_not_flat(rows):
     client._signed_request = MagicMock(return_value=rows)
     with pytest.raises((ValueError, KeyError)):
         client.position_amount(symbol="BTCUSDT", side=PatternSide.LONG)
+
+
+def test_algo_order_rate_limit_does_not_sleep_with_unprotected_position():
+    session = MagicMock()
+    response = session.request.return_value
+    response.status_code = 429
+    response.headers = {"Retry-After": "120"}
+    error = requests.HTTPError("rate limited", response=response)
+    response.raise_for_status.side_effect = error
+    sleeper = MagicMock()
+    client = BinanceUMTradingClient(
+        api_key="mock",
+        api_secret="mock",
+        session=session,
+        sleeper=sleeper,
+    )
+
+    with pytest.raises(requests.HTTPError):
+        client._signed_request(
+            "POST",
+            "/fapi/v1/algoOrder",
+            {"clientAlgoId": "po-sl-test"},
+        )
+
+    sleeper.assert_not_called()

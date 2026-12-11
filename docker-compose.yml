@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    env_file:
+      - .env.postgres
+    environment:
+      POSTGRES_USER: paper_observer
+      POSTGRES_DB: paper_observer
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paper_observer -d paper_observer"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - paper_observer_postgres:/var/lib/postgresql/data
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+
+volumes:
+  paper_observer_postgres:

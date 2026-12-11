@@ -90,6 +90,48 @@ def test_live_trading_requires_key_without_echoing_it(tmp_path: Path):
     assert "super-secret-key" not in str(raised.value)
 
 
+def test_live_trading_uses_separate_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    example = Path("config/local.example.yaml").read_text(encoding="utf-8")
+    text = (
+        example.replace("symbols: []", "symbols: [BTCUSDT]")
+        .replace("live_trading: false", "live_trading: true")
+        .replace('api_key: ""', 'api_key: "k"')
+        .replace('api_secret: ""', 'api_secret: "s"')
+        .replace("hot_symbols_top: 40", "hot_symbols_top: 0")
+        .replace("max_open_per_side: 0", "max_open_per_side: 1")
+        .replace('telegram_bot_token: ""', 'telegram_bot_token: "test-token"')
+        .replace('telegram_chat_id: ""', 'telegram_chat_id: "test-chat"')
+    )
+    local = tmp_path / "local.yaml"
+    local.write_text(text, encoding="utf-8")
+    paper_url = "postgresql://test:test@127.0.0.1:5432/paper"
+    live_url = "postgresql://test:test@127.0.0.1:5432/live"
+    monkeypatch.setenv("PAPER_OBSERVER_DATABASE_URL", paper_url)
+    monkeypatch.setenv("PAPER_OBSERVER_LIVE_DATABASE_URL", live_url)
+
+    config = load_config(local)
+
+    assert config.database_url == live_url
+    assert config.database_url != paper_url
+
+
+def test_live_trading_rejects_unsafe_unbounded_configuration(tmp_path: Path):
+    example = Path("config/local.example.yaml").read_text(encoding="utf-8")
+    text = (
+        example.replace("symbols: []", "symbols: [BTCUSDT]")
+        .replace("live_trading: false", "live_trading: true")
+        .replace('api_key: ""', 'api_key: "k"')
+        .replace('api_secret: ""', 'api_secret: "s"')
+    )
+    local = tmp_path / "local.yaml"
+    local.write_text(text, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="hot_symbols_top"):
+        load_config(local)
+
+
 def test_leverage_and_margin_type_are_bounded(tmp_path: Path):
     example = Path("config/local.example.yaml").read_text(encoding="utf-8")
     local = tmp_path / "local.yaml"

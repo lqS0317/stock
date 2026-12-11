@@ -1,13 +1,17 @@
-"""SQLite 模拟买入存储：仅插入，历史不可改写。"""
+"""PostgreSQL 交易日志存储。"""
 
 from __future__ import annotations
 
 import json
-import sqlite3
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+
+import psycopg
+from psycopg import Connection
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from paper_observer.journal.models import SimulatedBuy
 from paper_observer.patterns.types import PatternSignal
@@ -15,161 +19,29 @@ from paper_observer.patterns.types import PatternSignal
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
-def connect(db_path: Path | str) -> sqlite3.Connection:
-    path = Path(db_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+DbConnection = Connection[dict[str, Any]]
 
 
-def init_db(conn: sqlite3.Connection) -> None:
-    conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
-    _migrate_sell_columns(conn)
-    _migrate_quote_amount(conn)
-    _migrate_trade_direction(conn)
-    _migrate_open_side_index(conn)
-    _migrate_live_order_columns(conn)
-    conn.commit()
+def connect(database_url: str) -> DbConnection:
+    if not database_url.startswith(("postgresql://", "postgres://")):
+        raise ValueError("database URL must use PostgreSQL")
+    # 每条 store 操作本身都是单条原子 SQL。autocommit 可避免读取后遗留
+    # idle transaction，也保证某条语句失败后连接仍可用于实盘补偿流程。
+    return psycopg.connect(database_url, row_factory=dict_row, autocommit=True)
 
 
-def _migrate_sell_columns(conn: sqlite3.Connection) -> None:
-    """旧库的 status 只能是 open，需要重建后才能记录卖出。"""
-    row = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'simulated_buys'"
-    ).fetchone()
-    if row is None:
-        return
-    ddl = row[0] or ""
-    columns = {item[1] for item in conn.execute("PRAGMA table_info(simulated_buys)")}
-    if "protective_price" in columns and "IN ('open', 'closed')" in ddl:
-        return
-    conn.execute("PRAGMA foreign_keys = OFF")
-    conn.executescript(
-        """
-        CREATE TABLE simulated_buys_v2 (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          symbol TEXT NOT NULL,
-          pattern_tag TEXT NOT NULL CHECK (pattern_tag IN ('box_breakout', 'higher_high')),
-          buy_price TEXT NOT NULL,
-          projected_price TEXT,
-          entry_time TEXT NOT NULL,
-          rule_version TEXT NOT NULL,
-          status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
-          protective_price TEXT,
-          sell_price TEXT,
-          sell_time TEXT,
-          created_at TEXT NOT NULL
-        );
-        INSERT INTO simulated_buys_v2 (
-          id, symbol, pattern_tag, buy_price, projected_price,
-          entry_time, rule_version, status, created_at
-        )
-        SELECT
-          id, symbol, pattern_tag, buy_price, projected_price,
-          entry_time, rule_version, status, created_at
-        FROM simulated_buys;
-        DROP TABLE simulated_buys;
-        ALTER TABLE simulated_buys_v2 RENAME TO simulated_buys;
-        CREATE UNIQUE INDEX IF NOT EXISTS ux_simulated_buys_open_symbol
-          ON simulated_buys(symbol)
-          WHERE status = 'open';
-        """
-    )
-    conn.execute("PRAGMA foreign_keys = ON")
-
-
-def _migrate_quote_amount(conn: sqlite3.Connection) -> None:
-    """给已有库补上每笔买入金额。旧记录保持为空。"""
-    columns = {item[1] for item in conn.execute("PRAGMA table_info(simulated_buys)")}
-    if "quote_usdt" in columns:
-        return
-    conn.execute("ALTER TABLE simulated_buys ADD COLUMN quote_usdt TEXT")
-
-
-def _migrate_trade_direction(conn: sqlite3.Connection) -> None:
-    """旧记录默认为做多，并扩展形态约束以支持做空。"""
-    row = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'simulated_buys'"
-    ).fetchone()
-    if row is None:
-        return
-    ddl = row[0] or ""
-    columns = {item[1] for item in conn.execute("PRAGMA table_info(simulated_buys)")}
-    if "side" in columns and "box_breakdown" in ddl:
-        return
-    conn.execute("PRAGMA foreign_keys = OFF")
-    conn.executescript(
-        """
-        CREATE TABLE simulated_buys_v3 (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          symbol TEXT NOT NULL,
-          pattern_tag TEXT NOT NULL CHECK (
-            pattern_tag IN ('box_breakout', 'box_breakdown', 'higher_high', 'lower_low')
-          ),
-          side TEXT NOT NULL DEFAULT 'long' CHECK (side IN ('long', 'short')),
-          buy_price TEXT NOT NULL,
-          projected_price TEXT,
-          entry_time TEXT NOT NULL,
-          rule_version TEXT NOT NULL,
-          status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
-          protective_price TEXT,
-          sell_price TEXT,
-          sell_time TEXT,
-          quote_usdt TEXT,
-          created_at TEXT NOT NULL
-        );
-        INSERT INTO simulated_buys_v3 (
-          id, symbol, pattern_tag, side, buy_price, projected_price,
-          entry_time, rule_version, status, protective_price,
-          sell_price, sell_time, quote_usdt, created_at
-        )
-        SELECT
-          id, symbol, pattern_tag, 'long', buy_price, projected_price,
-          entry_time, rule_version, status, protective_price,
-          sell_price, sell_time, quote_usdt, created_at
-        FROM simulated_buys;
-        DROP TABLE simulated_buys;
-        ALTER TABLE simulated_buys_v3 RENAME TO simulated_buys;
-        CREATE UNIQUE INDEX IF NOT EXISTS ux_simulated_buys_open_symbol_side
-          ON simulated_buys(symbol, side)
-          WHERE status = 'open';
-        """
-    )
-    conn.execute("PRAGMA foreign_keys = ON")
-
-
-def _migrate_open_side_index(conn: sqlite3.Connection) -> None:
-    """每个符号每个方向最多一笔未平仓，允许同时持有多空。"""
-    indexes = {
-        row[1]
-        for row in conn.execute("PRAGMA index_list(simulated_buys)").fetchall()
-    }
-    if "ux_simulated_buys_open_symbol" in indexes:
-        conn.execute("DROP INDEX IF EXISTS ux_simulated_buys_open_symbol")
-    conn.execute(
-        """
-        CREATE UNIQUE INDEX IF NOT EXISTS ux_simulated_buys_open_symbol_side
-          ON simulated_buys(symbol, side)
-          WHERE status = 'open'
-        """
-    )
-
-
-def _migrate_live_order_columns(conn: sqlite3.Connection) -> None:
-    """为实盘开仓/止损单号和持仓数量补列。"""
-    columns = {item[1] for item in conn.execute("PRAGMA table_info(simulated_buys)")}
-    if "entry_order_id" not in columns:
-        conn.execute("ALTER TABLE simulated_buys ADD COLUMN entry_order_id TEXT")
-    if "stop_order_id" not in columns:
-        conn.execute("ALTER TABLE simulated_buys ADD COLUMN stop_order_id TEXT")
-    if "position_qty" not in columns:
-        conn.execute("ALTER TABLE simulated_buys ADD COLUMN position_qty TEXT")
+def init_db(conn: DbConnection) -> None:
+    """初始化全新 PostgreSQL schema；本功能不迁移 SQLite 数据。"""
+    schema = _SCHEMA_PATH.read_text(encoding="utf-8")
+    with conn.transaction():
+        for statement in schema.split(";"):
+            sql = statement.strip()
+            if sql:
+                conn.execute(sql)
 
 
 def update_live_orders(
-    conn: sqlite3.Connection,
+    conn: DbConnection,
     buy_id: int,
     *,
     entry_order_id: str | None,
@@ -179,8 +51,8 @@ def update_live_orders(
     conn.execute(
         """
         UPDATE simulated_buys
-        SET entry_order_id = ?, stop_order_id = ?, position_qty = ?
-        WHERE id = ? AND status = 'open'
+        SET entry_order_id = %s, stop_order_id = %s, position_qty = %s
+        WHERE id = %s AND status = 'open'
         """,
         (
             entry_order_id,
@@ -192,8 +64,107 @@ def update_live_orders(
     conn.commit()
 
 
+def update_live_stop(
+    conn: DbConnection,
+    buy_id: int,
+    *,
+    protective_price: Decimal,
+    stop_order_id: str,
+) -> None:
+    """原子保存新保护价和对应 Algo ID，避免二者状态错位。"""
+    conn.execute(
+        """
+        UPDATE simulated_buys
+        SET protective_price = %s, stop_order_id = %s
+        WHERE id = %s AND status = 'open'
+        """,
+        (str(protective_price), stop_order_id, buy_id),
+    )
+    conn.commit()
+
+
+def enqueue_algo_cleanup(
+    conn: DbConnection,
+    *,
+    symbol: str,
+    algo_id: str | None = None,
+    client_algo_id: str | None = None,
+) -> None:
+    """持久化待确认/待撤销条件单，后续轮询继续清理。"""
+    if not algo_id and not client_algo_id:
+        raise ValueError("algo cleanup id is required")
+    conn.execute(
+        """
+        INSERT INTO pending_algo_cleanup (
+          symbol, algo_id, client_algo_id, created_at
+        ) VALUES (%s, %s, %s, %s)
+        ON CONFLICT DO NOTHING
+        """,
+        (
+            symbol,
+            algo_id,
+            client_algo_id,
+            datetime.now(timezone.utc).isoformat(),
+        ),
+    )
+    conn.commit()
+
+
+def list_pending_algo_cleanups(conn: DbConnection) -> list[dict[str, Any]]:
+    return conn.execute(
+        "SELECT * FROM pending_algo_cleanup ORDER BY id ASC"
+    ).fetchall()
+
+
+def delete_pending_algo_cleanup(conn: DbConnection, cleanup_id: int) -> None:
+    conn.execute("DELETE FROM pending_algo_cleanup WHERE id = %s", (cleanup_id,))
+    conn.commit()
+
+
+def enqueue_entry_reconciliation(
+    conn: DbConnection,
+    *,
+    symbol: str,
+    side: str,
+    client_order_id: str,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO pending_entry_reconciliation (
+          symbol, side, client_order_id, created_at
+        ) VALUES (%s, %s, %s, %s)
+        ON CONFLICT DO NOTHING
+        """,
+        (
+            symbol,
+            side,
+            client_order_id,
+            datetime.now(timezone.utc).isoformat(),
+        ),
+    )
+    conn.commit()
+
+
+def list_pending_entry_reconciliations(
+    conn: DbConnection,
+) -> list[dict[str, Any]]:
+    return conn.execute(
+        "SELECT * FROM pending_entry_reconciliation ORDER BY id ASC"
+    ).fetchall()
+
+
+def delete_pending_entry_reconciliation(
+    conn: DbConnection, reconciliation_id: int
+) -> None:
+    conn.execute(
+        "DELETE FROM pending_entry_reconciliation WHERE id = %s",
+        (reconciliation_id,),
+    )
+    conn.commit()
+
+
 def has_open_buy(
-    conn: sqlite3.Connection,
+    conn: DbConnection,
     symbol: str,
     side: str | None = None,
 ) -> bool:
@@ -202,11 +173,11 @@ def has_open_buy(
     return get_open_buy(conn, symbol, side=side) is not None
 
 
-def list_open_buys(conn: sqlite3.Connection, symbol: str) -> list[SimulatedBuy]:
+def list_open_buys(conn: DbConnection, symbol: str) -> list[SimulatedBuy]:
     rows = conn.execute(
         """
         SELECT * FROM simulated_buys
-        WHERE symbol = ? AND status = 'open'
+        WHERE symbol = %s AND status = 'open'
         ORDER BY id ASC
         """,
         (symbol,),
@@ -214,12 +185,12 @@ def list_open_buys(conn: sqlite3.Connection, symbol: str) -> list[SimulatedBuy]:
     return [_row_to_buy(row) for row in rows]
 
 
-def count_open_buys_by_side(conn: sqlite3.Connection, side: str) -> int:
+def count_open_buys_by_side(conn: DbConnection, side: str) -> int:
     """全库同向未平仓笔数（跨合约）。"""
     row = conn.execute(
         """
         SELECT COUNT(*) AS n FROM simulated_buys
-        WHERE status = 'open' AND side = ?
+        WHERE status = 'open' AND side = %s
         """,
         (side,),
     ).fetchone()
@@ -227,7 +198,7 @@ def count_open_buys_by_side(conn: sqlite3.Connection, side: str) -> int:
 
 
 def get_open_buy(
-    conn: sqlite3.Connection,
+    conn: DbConnection,
     symbol: str,
     side: str | None = None,
 ) -> SimulatedBuy | None:
@@ -237,7 +208,7 @@ def get_open_buy(
     row = conn.execute(
         """
         SELECT * FROM simulated_buys
-        WHERE symbol = ? AND side = ? AND status = 'open'
+        WHERE symbol = %s AND side = %s AND status = 'open'
         LIMIT 1
         """,
         (symbol, side),
@@ -248,7 +219,7 @@ def get_open_buy(
 
 
 def insert_simulated_buy(
-    conn: sqlite3.Connection,
+    conn: DbConnection,
     signal: PatternSignal,
     quote_usdt: Decimal | None = None,
 ) -> SimulatedBuy | None:
@@ -268,7 +239,9 @@ def insert_simulated_buy(
         INSERT INTO simulated_buys (
           symbol, pattern_tag, side, buy_price, projected_price,
           entry_time, rule_version, status, quote_usdt, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'open', %s, %s)
+        ON CONFLICT (symbol, side) WHERE status = 'open' DO NOTHING
+        RETURNING id
         """,
         (
             signal.symbol,
@@ -282,23 +255,24 @@ def insert_simulated_buy(
             now,
         ),
     )
+    row = cur.fetchone()
     conn.commit()
-    return get_buy_by_id(conn, int(cur.lastrowid))
+    return get_buy_by_id(conn, int(row["id"])) if row is not None else None
 
 
 def update_protective_price(
-    conn: sqlite3.Connection, buy_id: int, protective_price: Decimal
+    conn: DbConnection, buy_id: int, protective_price: Decimal
 ) -> None:
     """更新当前保护价，不改买入价和规则版本。"""
     conn.execute(
-        "UPDATE simulated_buys SET protective_price = ? WHERE id = ? AND status = 'open'",
+        "UPDATE simulated_buys SET protective_price = %s WHERE id = %s AND status = 'open'",
         (str(protective_price), buy_id),
     )
     conn.commit()
 
 
 def close_simulated_buy(
-    conn: sqlite3.Connection,
+    conn: DbConnection,
     buy_id: int,
     *,
     sell_price: Decimal,
@@ -309,17 +283,17 @@ def close_simulated_buy(
     conn.execute(
         """
         UPDATE simulated_buys
-        SET status = 'closed', sell_price = ?, sell_time = ?
-        WHERE id = ? AND status = 'open'
+        SET status = 'closed', sell_price = %s, sell_time = %s
+        WHERE id = %s AND status = 'open'
         """,
         (str(sell_price), moment, buy_id),
     )
     conn.commit()
 
 
-def get_buy_by_id(conn: sqlite3.Connection, buy_id: int) -> SimulatedBuy | None:
+def get_buy_by_id(conn: DbConnection, buy_id: int) -> SimulatedBuy | None:
     row = conn.execute(
-        "SELECT * FROM simulated_buys WHERE id = ?",
+        "SELECT * FROM simulated_buys WHERE id = %s",
         (buy_id,),
     ).fetchone()
     if row is None:
@@ -328,7 +302,7 @@ def get_buy_by_id(conn: sqlite3.Connection, buy_id: int) -> SimulatedBuy | None:
 
 
 def upsert_buy_metrics(
-    conn: sqlite3.Connection,
+    conn: DbConnection,
     buy_id: int,
     *,
     floating_change_pct: str,
@@ -341,7 +315,7 @@ def upsert_buy_metrics(
         """
         INSERT INTO buy_metrics (
           buy_id, floating_change_pct, max_gain_pct, max_drawdown_pct, updated_at
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES (%s, %s, %s, %s, %s)
         ON CONFLICT(buy_id) DO UPDATE SET
           floating_change_pct = excluded.floating_change_pct,
           max_gain_pct = excluded.max_gain_pct,
@@ -353,31 +327,32 @@ def upsert_buy_metrics(
     conn.commit()
 
 
-def list_buy_metrics(conn: sqlite3.Connection) -> dict[int, sqlite3.Row]:
+def list_buy_metrics(conn: DbConnection) -> dict[int, dict[str, Any]]:
     rows = conn.execute("SELECT * FROM buy_metrics").fetchall()
     return {int(row["buy_id"]): row for row in rows}
 
 
-def list_buys(conn: sqlite3.Connection) -> list[SimulatedBuy]:
+def list_buys(conn: DbConnection) -> list[SimulatedBuy]:
     rows = conn.execute(
         "SELECT * FROM simulated_buys ORDER BY entry_time DESC, id DESC"
     ).fetchall()
     return [_row_to_buy(r) for r in rows]
 
 
-def _optional_decimal(row: sqlite3.Row, key: str) -> Decimal | None:
+def _optional_decimal(row: dict[str, Any], key: str) -> Decimal | None:
     if key not in row.keys() or row[key] is None:
         return None
     return Decimal(str(row[key]))
 
 
-def _optional_time(row: sqlite3.Row, key: str) -> datetime | None:
+def _optional_time(row: dict[str, Any], key: str) -> datetime | None:
     if key not in row.keys() or row[key] is None:
         return None
-    return datetime.fromisoformat(str(row[key]))
+    value = row[key]
+    return value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
 
 
-def _row_to_buy(row: sqlite3.Row) -> SimulatedBuy:
+def _row_to_buy(row: dict[str, Any]) -> SimulatedBuy:
     projected = row["projected_price"]
     return SimulatedBuy(
         id=int(row["id"]),
@@ -385,10 +360,10 @@ def _row_to_buy(row: sqlite3.Row) -> SimulatedBuy:
         pattern_tag=str(row["pattern_tag"]),
         buy_price=Decimal(str(row["buy_price"])),
         projected_price=Decimal(str(projected)) if projected is not None else None,
-        entry_time=datetime.fromisoformat(str(row["entry_time"])),
+        entry_time=_as_datetime(row["entry_time"]),
         rule_version=str(row["rule_version"]),
         status=str(row["status"]),
-        created_at=datetime.fromisoformat(str(row["created_at"])),
+        created_at=_as_datetime(row["created_at"]),
         protective_price=_optional_decimal(row, "protective_price"),
         sell_price=_optional_decimal(row, "sell_price"),
         sell_time=_optional_time(row, "sell_time"),
@@ -409,7 +384,7 @@ def _row_to_buy(row: sqlite3.Row) -> SimulatedBuy:
 
 
 def upsert_scan_universe(
-    conn: sqlite3.Connection,
+    conn: DbConnection,
     *,
     manual_symbols: list[str],
     hot_symbols: list[str],
@@ -424,7 +399,7 @@ def upsert_scan_universe(
         """
         INSERT INTO scan_universe (
           id, manual_symbols, hot_symbols, scan_symbols, refreshed_at
-        ) VALUES (1, ?, ?, ?, ?)
+        ) VALUES (1, %s, %s, %s, %s)
         ON CONFLICT(id) DO UPDATE SET
           manual_symbols = excluded.manual_symbols,
           hot_symbols = excluded.hot_symbols,
@@ -432,16 +407,16 @@ def upsert_scan_universe(
           refreshed_at = excluded.refreshed_at
         """,
         (
-            json.dumps(list(manual_symbols), ensure_ascii=False),
-            json.dumps(list(hot_symbols), ensure_ascii=False),
-            json.dumps(list(scan_symbols), ensure_ascii=False),
+            Jsonb(list(manual_symbols)),
+            Jsonb(list(hot_symbols)),
+            Jsonb(list(scan_symbols)),
             moment.astimezone(timezone.utc).isoformat(),
         ),
     )
     conn.commit()
 
 
-def get_scan_universe(conn: sqlite3.Connection) -> dict[str, Any] | None:
+def get_scan_universe(conn: DbConnection) -> dict[str, Any] | None:
     """读取扫描宇宙快照；尚无记录时返回 None。"""
     row = conn.execute(
         """
@@ -455,7 +430,7 @@ def get_scan_universe(conn: sqlite3.Connection) -> dict[str, Any] | None:
         "manual_symbols": _parse_symbol_list(row["manual_symbols"]),
         "hot_symbols": _parse_symbol_list(row["hot_symbols"]),
         "scan_symbols": _parse_symbol_list(row["scan_symbols"]),
-        "refreshed_at": datetime.fromisoformat(str(row["refreshed_at"])),
+        "refreshed_at": _as_datetime(row["refreshed_at"]),
     }
 
 
@@ -471,3 +446,7 @@ def _parse_symbol_list(raw: Any) -> list[str]:
         if isinstance(item, str) and item.strip():
             out.append(item.strip().upper())
     return out
+
+
+def _as_datetime(value: Any) -> datetime:
+    return value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
