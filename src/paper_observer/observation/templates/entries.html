@@ -12,6 +12,57 @@
     }
     h1 { font-size: 1.25rem; margin: 0 0 0.25rem; }
     p.note { margin: 0 0 1rem; color: #444; }
+    .universe {
+      border: 1px solid #ccc;
+      background: #fafafa;
+      padding: 0.75rem 0.9rem;
+      margin: 0 0 1rem;
+    }
+    .universe h2 {
+      font-size: 0.95rem;
+      margin: 0 0 0.35rem;
+      font-weight: 600;
+    }
+    .universe .meta { margin: 0 0 0.5rem; color: #555; font-size: 0.85rem; }
+    .universe .symbols {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+    .universe .symbols li {
+      border: 1px solid #ccc;
+      background: #fff;
+      padding: 0.15rem 0.45rem;
+      font-size: 0.85rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .universe .symbols li.manual {
+      border-color: #1a1a1a;
+      font-weight: 600;
+    }
+    .tabs { display: flex; gap: 0.5rem; margin: 0 0 1rem; }
+    .tabs button {
+      font: inherit;
+      color: #1a1a1a;
+      border: 1px solid #ccc;
+      background: #f4f4f4;
+      padding: 0.35rem 0.7rem;
+      cursor: pointer;
+    }
+    .tabs button.active { background: #1a1a1a; color: #fff; border-color: #1a1a1a; }
+    .pnl-box {
+      border: 2px solid #d00000;
+      color: #d00000;
+      padding: 0.7rem 0.9rem;
+      margin: 0 0 1rem;
+      display: flex;
+      gap: 1.5rem;
+      flex-wrap: wrap;
+      font-weight: 600;
+    }
     .table-wrap { overflow-x: auto; }
     table { border-collapse: collapse; width: 100%; min-width: 1400px; }
     th, td { border: 1px solid #ccc; padding: 0.4rem 0.6rem; text-align: left; color: #1a1a1a; white-space: nowrap; }
@@ -19,21 +70,53 @@
   </style>
 </head>
 <body>
-  <h1>模拟买入</h1>
-    <p class="note">仅纸面记录，不构成投资建议。未卖出时，浮动涨跌幅按当前价格相对买入价计算。已卖出时按卖出价计算。保护价会随新的箱体或波段低点更新，收盘跌破才卖出。</p>
+  <h1>模拟持仓</h1>
+  <section class="universe" aria-label="当前扫描宇宙">
+    <h2>当前扫描（共 {{ scan_count }}）</h2>
+    <p class="meta">热门按 24h 成交笔数；手动优先。刷新：{{ universe_refreshed_at }}</p>
+    {% if hot_symbols or manual_symbols %}
+    <ul class="symbols">
+      {% for symbol in manual_symbols %}
+      <li class="manual" title="手动">{{ symbol }}</li>
+      {% endfor %}
+      {% for symbol in hot_symbols %}
+      {% if symbol not in manual_symbols %}
+      <li title="热门">{{ symbol }}</li>
+      {% endif %}
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="meta">尚无扫描列表。等调度跑一轮后会显示热门币对。</p>
+    {% endif %}
+  </section>
+  <div class="tabs">
+    <button type="button" class="active" data-panel="open">当前持仓（{{ open_rows|length }}）</button>
+    <button type="button" data-panel="stop">止损卖出（{{ stop_rows|length }}）</button>
+    <button type="button" data-panel="take">止盈卖出（{{ take_rows|length }}）</button>
+  </div>
+  <div class="pnl-box">
+    <span>浮动总盈亏</span>
+    <span data-pnl="open">当前持仓 {{ open_pnl }} USDT</span>
+    <span data-pnl="stop" hidden>止损卖出 {{ stop_pnl }} USDT</span>
+    <span data-pnl="take" hidden>止盈卖出 {{ take_pnl }} USDT</span>
+  </div>
+  <p class="note">仅纸面记录，不构成投资建议。未平仓时按方向计算浮动涨跌幅；多头收盘跌破保护价、空头收盘突破保护价时平仓。止盈止损按方向判断，总盈亏按开仓金额乘涨跌幅计算。</p>
+
+  {% macro trade_table(rows, empty) %}
   <div class="table-wrap">
   <table>
     <thead>
       <tr>
         <th>交易对</th>
+        <th>方向</th>
         <th>形态</th>
         <th>预测价</th>
-        <th>买入价</th>
-        <th>买入金额 USDT</th>
+        <th>开仓价（买入价）</th>
+        <th>开仓金额（买入金额 USDT）</th>
         <th>当前价格</th>
         <th>保护价</th>
-        <th>卖出价</th>
-        <th>卖出时间</th>
+        <th>平仓价（卖出价）</th>
+        <th>平仓时间（卖出时间）</th>
         <th>浮动涨跌幅 %</th>
         <th>最高涨幅 %</th>
         <th>最大回撤 %</th>
@@ -46,6 +129,7 @@
       {% for row in rows %}
       <tr>
         <td>{{ row.symbol }}</td>
+        <td>{{ row.side }}</td>
         <td>{{ row.pattern_tag }}</td>
         <td>{{ row.projected_price }}</td>
         <td>{{ row.buy_price }}</td>
@@ -62,10 +146,31 @@
         <td>{{ row.entry_time }}</td>
       </tr>
       {% else %}
-      <tr><td colspan="15">还没有模拟买入。</td></tr>
+      <tr><td colspan="16">{{ empty }}</td></tr>
       {% endfor %}
     </tbody>
   </table>
   </div>
+  {% endmacro %}
+
+  <section data-panel-body="open">{{ trade_table(open_rows, "没有持仓。") }}</section>
+  <section data-panel-body="stop" hidden>{{ trade_table(stop_rows, "没有止损卖出。") }}</section>
+  <section data-panel-body="take" hidden>{{ trade_table(take_rows, "没有止盈卖出。") }}</section>
+  <script>
+    document.querySelectorAll(".tabs button").forEach((button) => {
+      button.addEventListener("click", () => {
+        const name = button.dataset.panel;
+        document.querySelectorAll(".tabs button").forEach((item) => {
+          item.classList.toggle("active", item === button);
+        });
+        document.querySelectorAll("[data-panel-body]").forEach((panel) => {
+          panel.hidden = panel.dataset.panelBody !== name;
+        });
+        document.querySelectorAll("[data-pnl]").forEach((item) => {
+          item.hidden = item.dataset.pnl !== name;
+        });
+      });
+    });
+  </script>
 </body>
 </html>

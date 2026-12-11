@@ -85,8 +85,8 @@ class BinanceUMPublicClient:
             return resp
         raise RuntimeError("rate limit retries exhausted")
 
-    def list_usdt_perpetuals(self) -> list[str]:
-        """列出正在交易的 U 本位 USDT 永续，含股票类永续，排除交割和已下架。"""
+    def list_usdt_perpetuals(self, *, include_tradifi: bool = True) -> list[str]:
+        """列出正在交易的 U 本位 USDT 永续；默认含股票类，热门池可关掉。"""
         url = f"{self.base_url}/fapi/v1/exchangeInfo"
         resp = self._request(url)
         payload = resp.json()
@@ -94,6 +94,7 @@ class BinanceUMPublicClient:
         if not isinstance(rows, list):
             raise ValueError("exchangeInfo missing symbols")
 
+        allowed_types = {"PERPETUAL", "TRADIFI_PERPETUAL"} if include_tradifi else {"PERPETUAL"}
         found: list[str] = []
         for row in rows:
             if not isinstance(row, dict):
@@ -101,7 +102,7 @@ class BinanceUMPublicClient:
             if row.get("status") != "TRADING":
                 continue
             # PERPETUAL 是币类永续，TRADIFI_PERPETUAL 是美股等股票类永续。
-            if row.get("contractType") not in {"PERPETUAL", "TRADIFI_PERPETUAL"}:
+            if row.get("contractType") not in allowed_types:
                 continue
             if row.get("quoteAsset") != "USDT":
                 continue
@@ -113,6 +114,15 @@ class BinanceUMPublicClient:
         if not symbols:
             raise ValueError("no trading USDT-M perpetuals")
         return symbols
+
+    def fetch_24hr_tickers(self) -> list[dict]:
+        """一次拉取全部合约 24h 行情（含 count 成交笔数等）。不带 symbol 时权重为 40。"""
+        url = f"{self.base_url}/fapi/v1/ticker/24hr"
+        resp = self._request(url)
+        payload = resp.json()
+        if not isinstance(payload, list):
+            raise ValueError("24hr ticker payload must be a list")
+        return [row for row in payload if isinstance(row, dict)]
 
     def fetch_last_prices(self) -> dict[str, str]:
         """一次拉取全部合约的最新成交价。不带 symbol 时权重为 2。"""
@@ -140,6 +150,7 @@ class BinanceUMPublicClient:
         *,
         interval: str = "15m",
         limit: int = 100,
+        end_time_ms: int | None = None,
     ) -> list[ClosedCandle]:
         """拉取公开 K 线；失败时抛出异常由上层失败关闭。"""
         if _SYMBOL_RE.fullmatch(symbol) is None:
@@ -147,10 +158,11 @@ class BinanceUMPublicClient:
         url = f"{self.base_url}/fapi/v1/klines"
         resp = self._request(
             url,
-            params={"symbol": symbol, "interval": interval, "limit": limit},
+            params={"symbol": symbol, "interval": interval, "limit": limit,
+                    **({"endTime": end_time_ms} if end_time_ms is not None else {})},
         )
         payload = resp.json()
-        if not isinstance(payload, list) or not payload:
+        if not isinstance(payload, list) or (not payload and end_time_ms is None):
             raise ValueError("empty klines payload")
         return [self._parse_kline(symbol, row) for row in payload]
 

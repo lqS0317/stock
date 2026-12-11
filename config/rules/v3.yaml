@@ -1,0 +1,37 @@
+rule_version: v3
+# 主周期改回 15m（结构形态在 5m 上触发太稀）。暂不叠加更高周期门禁。
+interval: 15m
+filter_interval: ""
+# 约 30 小时墙钟（120×15m）。
+structure_reset_lookback: 120
+# 确认低/高点后直接破箱；回踩仍保留。
+enable_reset_box_break: true
+# 开仓保护价相对进场至少这么远（%）。
+min_protective_distance_pct: 0.3
+
+box:
+  lookback: 60
+  min_lookback: 20
+  # 0 表示不按箱体振幅过滤。
+  max_amplitude_pct: 0
+  min_valid_lows: 3
+  min_valid_highs: 3
+  volume_multiple: 1.2
+  retest_tolerance_pct: 0.25
+  retest_max_bars: 6
+
+pivot:
+  left: 2
+  right: 2
+  min_wick_ratio: 0.25
+
+higher_high:
+  lookback: 60
+  min_swing_highs: 3
+  min_swing_lows: 3
+  pullback_tolerance_pct: 0.25
+
+# 见底/见顶后突破「左侧横盘或明显波段」：多空对称。
+reclaim:
+  min_wave_leg_bars: 5
+  min_bounce_pct: 0.4

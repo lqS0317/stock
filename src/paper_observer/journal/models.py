@@ -22,3 +22,7 @@ class SimulatedBuy:
     sell_price: Decimal | None = None
     sell_time: datetime | None = None
     quote_usdt: Decimal | None = None
+    side: str = "long"
+    entry_order_id: str | None = None
+    stop_order_id: str | None = None
+    position_qty: Decimal | None = None

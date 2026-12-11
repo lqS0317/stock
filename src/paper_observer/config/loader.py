@@ -16,31 +16,57 @@ logger = logging.getLogger("paper_observer")
 @dataclass(frozen=True)
 class BoxRules:
     lookback: int
+    min_lookback: int
     max_amplitude_pct: float
     min_valid_lows: int
+    min_valid_highs: int
     volume_multiple: float
+    retest_tolerance_pct: float
+    retest_max_bars: int
 
 
 @dataclass(frozen=True)
 class PivotRules:
     left: int
     right: int
+    min_wick_ratio: Decimal
 
 
 @dataclass(frozen=True)
 class HigherHighRules:
+    lookback: int
     min_swing_highs: int
     min_swing_lows: int
     pullback_tolerance_pct: float
 
 
 @dataclass(frozen=True)
+class ReclaimRules:
+    """见底/见顶后突破前横盘或前波段：腿长与最小波幅。"""
+
+    min_wave_leg_bars: int
+    min_bounce_pct: float
+
+
+@dataclass(frozen=True)
 class PatternRuleSet:
     rule_version: str
     interval: str
+    structure_reset_lookback: int
     box: BoxRules
     pivot: PivotRules
     higher_high: HigherHighRules
+    reclaim: ReclaimRules
+    filter_interval: str = ""
+    enable_reset_box_break: bool = False
+    min_protective_distance_pct: float = 0.0
+
+
+@dataclass(frozen=True)
+class NotifyConfig:
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    lark_webhook_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -60,6 +86,10 @@ class AppConfig:
     api_secret: str
     leverage: int
     margin_type: str
+    max_open_per_side: int = 0
+    hot_symbols_top: int = 0
+    hot_symbols_refresh_seconds: int = 1800
+    notify: NotifyConfig = NotifyConfig()
 
 
 def setup_logging(level: int = logging.INFO) -> None:
@@ -95,6 +125,12 @@ def _require_positive_float(value: Any, name: str) -> float:
     return float(value)
 
 
+def _require_non_negative_float(value: Any, name: str) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or float(value) < 0:
+        raise ValueError(f"{name} must be a non-negative number")
+    return float(value)
+
+
 def load_rules(path: Path | str) -> PatternRuleSet:
     """加载版本化形态规则。"""
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
@@ -106,27 +142,64 @@ def load_rules(path: Path | str) -> PatternRuleSet:
         raise ValueError("rule_version is required")
 
     interval = str(raw.get("interval") or "15m")
+    filter_interval = str(raw.get("filter_interval") or "").strip()
+    if filter_interval and filter_interval not in {"1m", "5m", "15m"}:
+        raise ValueError("filter_interval must be 1m, 5m, or 15m")
+    if interval not in {"1m", "5m", "15m"}:
+        raise ValueError("interval must be 1m, 5m, or 15m")
+    enable_reset_box_break = raw.get("enable_reset_box_break", False)
+    if not isinstance(enable_reset_box_break, bool):
+        raise ValueError("enable_reset_box_break must be true or false")
+    min_protective_distance_pct = float(raw.get("min_protective_distance_pct") or 0)
+    if min_protective_distance_pct < 0:
+        raise ValueError("min_protective_distance_pct must be >= 0")
     box_raw = raw.get("box") or {}
     pivot_raw = raw.get("pivot") or {}
     hh_raw = raw.get("higher_high") or {}
 
     box = BoxRules(
         lookback=_require_positive_int(box_raw.get("lookback"), "box.lookback"),
-        max_amplitude_pct=_require_positive_float(
+        min_lookback=_require_positive_int(
+            box_raw.get("min_lookback", 20),
+            "box.min_lookback",
+        ),
+        max_amplitude_pct=_require_non_negative_float(
             box_raw.get("max_amplitude_pct"), "box.max_amplitude_pct"
         ),
         min_valid_lows=_require_positive_int(
             box_raw.get("min_valid_lows"), "box.min_valid_lows"
         ),
+        min_valid_highs=_require_positive_int(
+            box_raw.get("min_valid_highs", box_raw.get("min_valid_lows")),
+            "box.min_valid_highs",
+        ),
         volume_multiple=_require_positive_float(
             box_raw.get("volume_multiple"), "box.volume_multiple"
+        ),
+        retest_tolerance_pct=_require_positive_float(
+            box_raw.get("retest_tolerance_pct", 1.0),
+            "box.retest_tolerance_pct",
+        ),
+        retest_max_bars=_require_positive_int(
+            box_raw.get("retest_max_bars", 4),
+            "box.retest_max_bars",
         ),
     )
     pivot = PivotRules(
         left=_require_positive_int(pivot_raw.get("left"), "pivot.left"),
         right=_require_positive_int(pivot_raw.get("right"), "pivot.right"),
+        min_wick_ratio=_require_positive_decimal(
+            pivot_raw.get("min_wick_ratio", 0.30),
+            "pivot.min_wick_ratio",
+        ),
     )
+    if pivot.min_wick_ratio > 1:
+        raise ValueError("pivot.min_wick_ratio must be <= 1")
     higher_high = HigherHighRules(
+        lookback=_require_positive_int(
+            hh_raw.get("lookback", box.lookback),
+            "higher_high.lookback",
+        ),
         min_swing_highs=_require_positive_int(
             hh_raw.get("min_swing_highs"), "higher_high.min_swing_highs"
         ),
@@ -140,13 +213,35 @@ def load_rules(path: Path | str) -> PatternRuleSet:
     )
     if higher_high.min_swing_highs < 2 or higher_high.min_swing_lows < 2:
         raise ValueError("higher_high minima must be >= 2")
+    if box.min_lookback > box.lookback:
+        raise ValueError("box.min_lookback must be <= box.lookback")
+
+    reclaim_raw = raw.get("reclaim") or {}
+    reclaim = ReclaimRules(
+        min_wave_leg_bars=_require_positive_int(
+            reclaim_raw.get("min_wave_leg_bars", 8),
+            "reclaim.min_wave_leg_bars",
+        ),
+        min_bounce_pct=_require_positive_float(
+            reclaim_raw.get("min_bounce_pct", 0.8),
+            "reclaim.min_bounce_pct",
+        ),
+    )
 
     return PatternRuleSet(
         rule_version=rule_version,
         interval=interval,
+        filter_interval=filter_interval,
+        enable_reset_box_break=enable_reset_box_break,
+        min_protective_distance_pct=min_protective_distance_pct,
+        structure_reset_lookback=_require_positive_int(
+            raw.get("structure_reset_lookback", max(box.lookback * 3, higher_high.lookback * 3)),
+            "structure_reset_lookback",
+        ),
         box=box,
         pivot=pivot,
         higher_high=higher_high,
+        reclaim=reclaim,
     )
 
 
@@ -192,7 +287,7 @@ def load_config(path: Path | str) -> AppConfig:
     if not isinstance(raw, dict):
         raise ValueError("config file must be a mapping")
 
-    # 空列表表示扫描全部正在交易的 U 本位 USDT 永续，而不是固定白名单。
+    # symbols 只放手动关注；热门池由 hot_symbols_top 按成交笔数（人气）自动补齐。
     symbols_raw = raw.get("symbols") or []
     if not isinstance(symbols_raw, list) or not all(
         isinstance(item, str) and item.strip() for item in symbols_raw
@@ -219,6 +314,29 @@ def load_config(path: Path | str) -> AppConfig:
         raise ValueError("fetch_concurrency must be an int from 1 to 10")
 
     live_trading, api_key, api_secret, leverage, margin_type = _load_trading(raw)
+    notify = _load_notify(raw.get("notify") or {})
+
+    max_open_raw = raw.get("max_open_per_side", 0)
+    if (
+        not isinstance(max_open_raw, int)
+        or isinstance(max_open_raw, bool)
+        or max_open_raw < 0
+    ):
+        raise ValueError("max_open_per_side must be an int >= 0")
+
+    hot_top = raw.get("hot_symbols_top", 0)
+    if not isinstance(hot_top, int) or isinstance(hot_top, bool) or hot_top < 0:
+        raise ValueError("hot_symbols_top must be an int >= 0")
+    if hot_top > 100:
+        raise ValueError("hot_symbols_top must be <= 100")
+
+    hot_refresh = raw.get("hot_symbols_refresh_seconds", 1800)
+    if (
+        not isinstance(hot_refresh, int)
+        or isinstance(hot_refresh, bool)
+        or hot_refresh < 60
+    ):
+        raise ValueError("hot_symbols_refresh_seconds must be an int >= 60")
 
     return AppConfig(
         symbols=list(symbols),
@@ -240,4 +358,29 @@ def load_config(path: Path | str) -> AppConfig:
         api_secret=api_secret,
         leverage=leverage,
         margin_type=margin_type,
+        max_open_per_side=max_open_raw,
+        hot_symbols_top=hot_top,
+        hot_symbols_refresh_seconds=hot_refresh,
+        notify=notify,
+    )
+
+
+def _load_notify(raw: Any) -> NotifyConfig:
+    if raw is None:
+        return NotifyConfig()
+    if not isinstance(raw, dict):
+        raise ValueError("notify must be a mapping")
+    token = str(raw.get("telegram_bot_token") or "").strip()
+    chat_id = str(raw.get("telegram_chat_id") or "").strip()
+    lark = str(raw.get("lark_webhook_url") or "").strip()
+    if bool(token) != bool(chat_id):
+        raise ValueError("telegram_bot_token and telegram_chat_id must be set together")
+    if lark:
+        from paper_observer.notify.notifier import _validate_lark_webhook
+
+        lark = _validate_lark_webhook(lark)
+    return NotifyConfig(
+        telegram_bot_token=token,
+        telegram_chat_id=chat_id,
+        lark_webhook_url=lark,
     )

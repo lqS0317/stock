@@ -19,8 +19,11 @@ _TEMPLATE_PATH = Path(__file__).parent / "templates" / "entries.html"
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 _PATTERN_LABELS = {
     "box_breakout": "箱体突破",
+    "box_breakdown": "箱体跌破",
     "higher_high": "高低点抬高",
+    "lower_low": "高低点降低",
 }
+_SIDE_LABELS = {"long": "做多", "short": "做空"}
 _MISSING = "—"
 logger = logging.getLogger("paper_observer.observation")
 
@@ -34,7 +37,9 @@ def render_entries_page() -> str:
     saved = store.list_buy_metrics(conn)
     prices = _last_prices()
     now = datetime.now(timezone.utc)
-    rows = []
+    open_rows = []
+    stop_rows = []
+    take_rows = []
     for buy in buys:
         metrics = saved.get(buy.id)
         entry = buy.entry_time if buy.entry_time.tzinfo else buy.entry_time.replace(tzinfo=timezone.utc)
@@ -44,9 +49,9 @@ def render_entries_page() -> str:
             end = end.replace(tzinfo=timezone.utc)
         hold_seconds = max(int((end - entry).total_seconds()), 0)
         change_price = str(buy.sell_price) if closed else prices.get(buy.symbol)
-        rows.append(
-            {
+        row = {
                 "symbol": buy.symbol,
+                "side": _SIDE_LABELS.get(buy.side, buy.side),
                 "pattern_tag": _PATTERN_LABELS.get(buy.pattern_tag, buy.pattern_tag),
                 "projected_price": (
                     str(buy.projected_price) if buy.projected_price is not None else ""
@@ -68,19 +73,71 @@ def render_entries_page() -> str:
                 "rule_version": buy.rule_version,
                 "entry_time": _format_entry_time(buy.entry_time),
             }
-        )
+        if not closed:
+            open_rows.append(row)
+        elif (
+            buy.sell_price < buy.buy_price
+            if buy.side == "short"
+            else buy.sell_price > buy.buy_price
+        ):
+            take_rows.append(row)
+        else:
+            stop_rows.append(row)
+    default_quote = config.buy_quote_usdt
+    universe = store.get_scan_universe(conn) or {
+        "manual_symbols": list(config.symbols),
+        "hot_symbols": [],
+        "scan_symbols": list(config.symbols),
+        "refreshed_at": None,
+    }
     template = _TEMPLATE_PATH.read_text(encoding="utf-8")
     try:
-        return render_template_string(template, rows=rows)
+        return render_template_string(
+            template,
+            open_rows=open_rows,
+            stop_rows=stop_rows,
+            take_rows=take_rows,
+            open_pnl=_format_pnl(_sum_pnl(open_rows, default_quote)),
+            stop_pnl=_format_pnl(_sum_pnl(stop_rows, default_quote)),
+            take_pnl=_format_pnl(_sum_pnl(take_rows, default_quote)),
+            manual_symbols=universe["manual_symbols"],
+            hot_symbols=universe["hot_symbols"],
+            scan_count=len(universe["scan_symbols"]),
+            universe_refreshed_at=_format_entry_time(universe["refreshed_at"])
+            if universe.get("refreshed_at")
+            else _MISSING,
+        )
     finally:
         conn.close()
+
+
+def _sum_pnl(rows: list[dict[str, str]], default_quote: Decimal) -> Decimal:
+    """按买入金额乘涨跌幅汇总，单位 USDT。没有记下金额时用配置里的每笔金额。"""
+    total = Decimal("0")
+    for row in rows:
+        pct_raw = row["floating_change_pct"]
+        if pct_raw == _MISSING:
+            continue
+        quote_raw = row["quote_usdt"]
+        quote = default_quote if quote_raw == _MISSING else Decimal(quote_raw)
+        total += quote * Decimal(pct_raw) / Decimal("100")
+    return total
+
+
+def _format_pnl(total: Decimal) -> str:
+    sign = "+" if total > 0 else ""
+    return f"{sign}{total:.4f}"
 
 
 def _floating_change(buy: SimulatedBuy, last_price: str | None, metrics) -> str:
     """有当前价时按价差计算；没有当前价时退回扫描写下的收盘涨跌幅。"""
     if last_price:
         try:
-            pct = price_change_pct(buy.buy_price, Decimal(last_price))
+            pct = price_change_pct(
+                buy.buy_price,
+                Decimal(last_price),
+                side=buy.side,
+            )
         except (InvalidOperation, ValueError):
             pct = None
         if pct is not None:

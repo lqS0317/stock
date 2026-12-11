@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -81,6 +82,7 @@ def build_box_series(
     equal_high: bool = False,
     low_volume: bool = False,
     missing_bar: bool = False,
+    strong_highs: bool = False,
 ) -> list[ClosedCandle]:
     """构造满足/破坏箱体突破条件的离线样本。"""
     base = start or datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
@@ -89,13 +91,14 @@ def build_box_series(
     # 基础窄幅震荡：high~101, low~100 → 振幅 1%
     # 在 lookback 内植入 3 个分形低点（索引 2, 7, 12 相对 window）
     pivot_rel = {2, 7, 12}
+    high_pivot_rel = {4, 9, 14}
 
     for i in range(lookback):
         t = base + timedelta(minutes=15 * i)
         is_pivot = i in pivot_rel
         low = "99.50" if is_pivot else "100.00"
         # 非 pivot 的邻居不能更低
-        high = "101.00"
+        high = "101.20" if strong_highs and i in high_pivot_rel else "101.00"
         open_ = "100.40"
         close = "100.60"
         vol = "1000"
@@ -142,3 +145,95 @@ def build_box_series(
         del candles[5]
 
     return candles
+
+
+def build_higher_high_reversal_series(
+    *,
+    symbol: str = "ETHUSDT",
+    include_reversal: bool = True,
+) -> list[ClosedCandle]:
+    """构造三组高低点抬高、突破、回踩和重新转强的样本。"""
+    base = datetime(2026, 2, 1, 0, 0, tzinfo=timezone.utc)
+    highs = [
+        "106", "107", "106", "107", "108", "110", "108", "109",
+        "108", "109", "110", "113", "110", "111", "110", "112",
+        "113", "116", "113", "114", "118", "105.50", "106.50",
+    ]
+    lows = [
+        "101", "101", "100", "101", "103", "103", "104", "104",
+        "102", "104", "105", "105", "106", "106", "104", "106",
+        "107", "107", "108", "108", "109", "103.80", "104.20",
+    ]
+    closes = [
+        "104", "105", "102", "105", "106", "108", "106", "107",
+        "104", "107", "108", "111", "108", "109", "106", "110",
+        "111", "114", "111", "112", "117", "104.50", "106.00",
+    ]
+    candles = [
+        make_candle(
+            symbol,
+            base + timedelta(minutes=15 * i),
+            open_=closes[i],
+            high=highs[i],
+            low=lows[i],
+            close=closes[i],
+            volume="1000",
+        )
+        for i in range(len(highs))
+    ]
+    return candles if include_reversal else candles[:-1]
+
+
+def build_box_retest_series(**kwargs) -> list[ClosedCandle]:
+    candles = build_box_series(**kwargs)
+    last = candles[-1]
+    candles.append(
+        make_candle(
+            last.symbol,
+            last.open_time + timedelta(minutes=15),
+            open_="101.50",
+            high="101.60",
+            low="100.90",
+            close="101.30",
+            volume="1000",
+        )
+    )
+    return candles
+
+
+def build_lower_low_reversal_series(
+    *, symbol: str = "ETHUSDT"
+) -> list[ClosedCandle]:
+    """把多头样本沿价格 200 镜像，得到空头反弹转弱样本。"""
+    out: list[ClosedCandle] = []
+    ceiling = Decimal("200")
+    for candle in build_higher_high_reversal_series(symbol=symbol):
+        out.append(
+            make_candle(
+                symbol,
+                candle.open_time,
+                open_=str(ceiling - candle.open),
+                high=str(ceiling - candle.low),
+                low=str(ceiling - candle.high),
+                close=str(ceiling - candle.close),
+                volume=str(candle.volume),
+            )
+        )
+    return out
+
+
+def mirror_candles(
+    candles: list[ClosedCandle],
+    *,
+    ceiling: Decimal = Decimal("200"),
+) -> list[ClosedCandle]:
+    return [
+        replace(
+            candle,
+            open=ceiling - candle.open,
+            high=ceiling - candle.low,
+            low=ceiling - candle.high,
+            close=ceiling - candle.close,
+        )
+        for candle in candles
+    ]

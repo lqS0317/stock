@@ -4,13 +4,14 @@ from pathlib import Path
 
 from paper_observer.config.loader import load_config
 from paper_observer.journal import store
-from paper_observer.patterns.types import PatternSignal, PatternTag
-from paper_observer.scheduler.runner import process_symbol_candles
-from tests.helpers import build_box_series, make_candle
+from paper_observer.patterns.types import PatternSide, PatternSignal, PatternTag
+from paper_observer.scheduler.runner import _maybe_sell, process_symbol_candles
+from tests.helpers import build_box_retest_series, make_candle
 
 
 def _config(tmp_path: Path):
     example = Path("config/local.example.yaml").read_text(encoding="utf-8")
+    example = example.replace("config/rules/v3.yaml", "config/rules/v2.yaml")
     local = tmp_path / "local.yaml"
     db = tmp_path / "sell.db"
     local.write_text(example.replace("data/paper_observer.db", str(db)), encoding="utf-8")
@@ -21,13 +22,13 @@ def test_close_below_box_low_sells_and_allows_another_buy(tmp_path: Path):
     config, db = _config(tmp_path)
     conn = store.connect(db)
     store.init_db(conn)
-    candles = build_box_series()
+    candles = build_box_retest_series()
     assert process_symbol_candles(conn, config, candles) == [1]
 
     opened = store.get_open_buy(conn, "BTCUSDT")
     assert opened is not None
     assert opened.protective_price == Decimal("99.50")
-    assert opened.buy_price == Decimal("101.50")
+    assert opened.buy_price == Decimal("101.30")
 
     last = candles[-1]
     broken = make_candle(
@@ -44,7 +45,7 @@ def test_close_below_box_low_sells_and_allows_another_buy(tmp_path: Path):
     assert sold is not None
     assert sold.status == "closed"
     assert sold.sell_price == Decimal("99.00")
-    assert sold.buy_price == Decimal("101.50")
+    assert sold.buy_price == Decimal("101.30")
     assert store.get_open_buy(conn, "BTCUSDT") is None
 
     again = store.insert_simulated_buy(
@@ -66,7 +67,7 @@ def test_close_equal_to_protective_price_does_not_sell(tmp_path: Path):
     config, db = _config(tmp_path)
     conn = store.connect(db)
     store.init_db(conn)
-    candles = build_box_series()
+    candles = build_box_retest_series()
     process_symbol_candles(conn, config, candles)
     last = candles[-1]
     held = make_candle(

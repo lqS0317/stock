@@ -1,6 +1,12 @@
-# 留空：每轮扫描全部正在交易的 U 本位 USDT 永续，含股票类永续。
-# 只想扫一部分时再填写，例如 symbols: [BTCUSDT, ETHUSDT]
+# 只放自己手动加的合约；热门池由程序按 24h 成交笔数（人气）自动刷新。
+# 例如:
+# symbols: [BTCUSDT, ETHUSDT]
 symbols: []
+
+# 按 24h 成交笔数取前 N 个加密永续（不含股票类）；0 关闭自动热门。
+hot_symbols_top: 40
+# 热门列表刷新间隔（秒），4 小时。
+hot_symbols_refresh_seconds: 14400
 
 poll_interval_seconds: 60
 # 同时拉取的合约数，最大 10。限流时按 Retry-After 暂停。
@@ -12,17 +18,28 @@ bind_host: 127.0.0.1
 bind_port: 8765
 
 database_path: data/paper_observer.db
-rules_path: config/rules/v1.yaml
+rules_path: config/rules/v3.yaml
 
 # 每笔买入使用的 USDT 金额。
 buy_quote_usdt: 100
 
-# 真实交易。false 时只做模拟，密钥可以留空。
+# 同向持仓不限制数量（0 表示不限制）。
+max_open_per_side: 0
+
+# 真实交易（主网 fapi.binance.com）。false=本地模拟盘；true=真实下单+STOP_MARKET 止损。
+# 保护价上移/下移（按方向）时会撤旧止损并改挂新止损；平仓以交易所仓位为准。
 # 密钥只写在本机的 config/local.yaml，不要写进 example，也不要提交到 git。
 live_trading: false
 api_key: ""
 api_secret: ""
-# 开仓杠杆，1 到 125。
+# 开仓杠杆，1 到 125。建议先用 1 倍验证全流程。
 leverage: 1
 # ISOLATED 逐仓，CROSSED 全仓。
 margin_type: ISOLATED
+
+# 失败通知：可只配 Telegram、只配飞书，或两个都配。留空则不推送。
+# 飞书机器人 Webhook 仅允许 open.feishu.cn / open.larksuite.com。
+notify:
+  telegram_bot_token: ""
+  telegram_chat_id: ""
+  lark_webhook_url: ""

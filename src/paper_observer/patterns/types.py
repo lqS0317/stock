@@ -10,7 +10,14 @@ from enum import Enum
 
 class PatternTag(str, Enum):
     BOX_BREAKOUT = "box_breakout"
+    BOX_BREAKDOWN = "box_breakdown"
     HIGHER_HIGH = "higher_high"
+    LOWER_LOW = "lower_low"
+
+
+class PatternSide(str, Enum):
+    LONG = "long"
+    SHORT = "short"
 
 
 @dataclass(frozen=True)
@@ -21,3 +28,5 @@ class PatternSignal:
     projected_price: Decimal | None
     signal_time: datetime
     rule_version: str
+    protective_price: Decimal | None = None
+    side: PatternSide = PatternSide.LONG

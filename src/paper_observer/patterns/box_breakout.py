@@ -6,13 +6,164 @@ from decimal import Decimal
 
 from paper_observer.config.loader import PatternRuleSet
 from paper_observer.market.models import ClosedCandle
-from paper_observer.patterns.pivots import extract_pivot_lows
-from paper_observer.patterns.types import PatternSignal, PatternTag
+from paper_observer.patterns.pivots import (
+    SwingPivot,
+    candles_after_structure_reset,
+    extract_pivot_highs,
+    extract_pivot_lows,
+    extract_strong_pivot_highs,
+    extract_strong_pivot_lows,
+)
+from paper_observer.patterns.types import PatternSide, PatternSignal, PatternTag
+
+
+def evolving_box_bounds(
+    bars: list[ClosedCandle],
+    rules: PatternRuleSet,
+    *,
+    side: PatternSide,
+) -> tuple[Decimal, Decimal] | None:
+    """
+    递进箱体：箱顶/箱底随已确认强端点各自更新。
+
+    多头：更高强高点抬高箱顶；更高强低点立刻抬高箱底（不必等新高）。
+    空头：镜像——更低强低点压低箱底；更低强高点立刻压低箱顶。
+    """
+    if not bars:
+        return None
+    left = rules.pivot.left
+    right = rules.pivot.right
+    wick = rules.pivot.min_wick_ratio
+    highs = extract_strong_pivot_highs(
+        bars, left=left, right=right, min_wick_ratio=wick
+    )
+    lows = extract_strong_pivot_lows(
+        bars, left=left, right=right, min_wick_ratio=wick
+    )
+
+    if side == PatternSide.LONG:
+        return _evolve_long_box(bars, highs, lows, rules)
+    return _evolve_short_box(bars, highs, lows, rules)
+
+
+def _evolve_long_box(
+    bars: list[ClosedCandle],
+    highs: list[SwingPivot],
+    lows: list[SwingPivot],
+    rules: PatternRuleSet,
+) -> tuple[Decimal, Decimal] | None:
+    if not highs:
+        return None
+    first = highs[0]
+    prior_lows = [p for p in lows if p.index <= first.index]
+    box_low = min((p.price for p in prior_lows), default=bars[0].low)
+    box_low = min(box_low, bars[0].low)
+    box_high = first.price
+
+    events: list[tuple[int, str, SwingPivot]] = []
+    for high in highs:
+        if high.index > first.index:
+            events.append((high.index, "h", high))
+    for low in lows:
+        if low.index > first.index:
+            events.append((low.index, "l", low))
+    events.sort(key=lambda item: (item[0], 0 if item[1] == "l" else 1))
+
+    for _, kind, pivot in events:
+        if kind == "l":
+            if pivot.price > box_low:
+                box_low = pivot.price
+        elif pivot.price > box_high:
+            box_high = pivot.price
+
+    return _validate_box(box_low, box_high, highs, lows, bars, rules, PatternSide.LONG)
+
+
+def _evolve_short_box(
+    bars: list[ClosedCandle],
+    highs: list[SwingPivot],
+    lows: list[SwingPivot],
+    rules: PatternRuleSet,
+) -> tuple[Decimal, Decimal] | None:
+    if not lows:
+        return None
+    first = lows[0]
+    prior_highs = [p for p in highs if p.index <= first.index]
+    box_high = max((p.price for p in prior_highs), default=bars[0].high)
+    box_high = max(box_high, bars[0].high)
+    box_low = first.price
+
+    events: list[tuple[int, str, SwingPivot]] = []
+    for low in lows:
+        if low.index > first.index:
+            events.append((low.index, "l", low))
+    for high in highs:
+        if high.index > first.index:
+            events.append((high.index, "h", high))
+    events.sort(key=lambda item: (item[0], 0 if item[1] == "h" else 1))
+
+    for _, kind, pivot in events:
+        if kind == "h":
+            if pivot.price < box_high:
+                box_high = pivot.price
+        elif pivot.price < box_low:
+            box_low = pivot.price
+
+    return _validate_box(box_low, box_high, highs, lows, bars, rules, PatternSide.SHORT)
+
+
+def _validate_box(
+    box_low: Decimal,
+    box_high: Decimal,
+    highs: list[SwingPivot],
+    lows: list[SwingPivot],
+    bars: list[ClosedCandle],
+    rules: PatternRuleSet,
+    side: PatternSide,
+) -> tuple[Decimal, Decimal] | None:
+    if box_low <= 0 or box_high <= box_low:
+        return None
+    amplitude_pct = (box_high - box_low) / box_low * Decimal("100")
+    if (
+        rules.box.max_amplitude_pct > 0
+        and amplitude_pct > Decimal(str(rules.box.max_amplitude_pct))
+    ):
+        return None
+
+    count_highs = highs
+    count_lows = lows
+    if rules.rule_version == "v3":
+        # 箱体触点只要求分形确认；影线/快速反转等强条件留给结构重置和保护价。
+        count_highs = extract_pivot_highs(
+            bars, left=rules.pivot.left, right=rules.pivot.right
+        )
+        count_lows = extract_pivot_lows(
+            bars, left=rules.pivot.left, right=rules.pivot.right
+        )
+    low_count = len(count_lows)
+    high_count = len(count_highs)
+    if bars[0].low <= box_low and not any(p.index == 0 for p in count_lows):
+        low_count += 1
+    if bars[0].high >= box_high and not any(p.index == 0 for p in count_highs):
+        high_count += 1
+    if low_count < rules.box.min_valid_lows:
+        return None
+    if high_count < rules.box.min_valid_highs:
+        return None
+    return box_low, box_high
 
 
 def box_range_low(window: list[ClosedCandle], rules: PatternRuleSet) -> Decimal | None:
     """窗口本身是有效箱体时返回最低价。不要求已经突破。"""
     lookback = rules.box.lookback
+    min_lookback = getattr(rules.box, "min_lookback", lookback)
+    if rules.rule_version == "v3":
+        max_bars = getattr(rules, "structure_reset_lookback", lookback)
+        if len(window) < min_lookback or len(window) > max_bars:
+            return None
+        bounds = evolving_box_bounds(window, rules, side=PatternSide.LONG)
+        return None if bounds is None else bounds[0]
+
     if len(window) < lookback:
         return None
     bars = window[-lookback:]
@@ -21,10 +172,13 @@ def box_range_low(window: list[ClosedCandle], rules: PatternRuleSet) -> Decimal 
     if box_low <= 0:
         return None
     amplitude_pct = (box_high - box_low) / box_low * Decimal("100")
-    if amplitude_pct > Decimal(str(rules.box.max_amplitude_pct)):
+    if (
+        rules.box.max_amplitude_pct > 0
+        and amplitude_pct > Decimal(str(rules.box.max_amplitude_pct))
+    ):
         return None
-    pivots = extract_pivot_lows(bars, left=rules.pivot.left, right=rules.pivot.right)
-    if len(pivots) < rules.box.min_valid_lows:
+    lows = extract_pivot_lows(bars, left=rules.pivot.left, right=rules.pivot.right)
+    if len(lows) < rules.box.min_valid_lows:
         return None
     return box_low
 
@@ -34,35 +188,215 @@ def detect_box_breakout(
     rules: PatternRuleSet,
 ) -> PatternSignal | None:
     """
-    在已收盘连续 K 线上检测箱体突破。
-    lookback 窗口不含突破棒；收盘价必须严格高于箱体上沿。
+    在已收盘连续 K 线上检测箱体突破后的首次有效回踩。
+    v3 从结构重置点之后计算；突破本身不买入。
     """
-    lookback = rules.box.lookback
-    if len(candles) < lookback + 1:
-        return None
+    if rules.rule_version == "v3":
+        long_signal = _detect_box_on_series(
+            candles_after_structure_reset(candles, rules, PatternSide.LONG, include_equal_box_touches=True),
+            rules,
+            side=PatternSide.LONG,
+        )
+        if long_signal is not None:
+            return long_signal
+        return _detect_box_on_series(
+            candles_after_structure_reset(candles, rules, PatternSide.SHORT, include_equal_box_touches=True),
+            rules,
+            side=PatternSide.SHORT,
+        )
+    return _detect_box_on_series(candles, rules, side=None)
 
-    window = candles[-(lookback + 1) : -1]
-    breakout = candles[-1]
-    box_low = box_range_low(window, rules)
-    if box_low is None:
-        return None
-    box_high = max(c.high for c in window)
 
-    avg_volume = sum((c.volume for c in window), Decimal("0")) / Decimal(len(window))
+def detect_reset_box_break(
+    candles: list[ClosedCandle],
+    rules: PatternRuleSet,
+) -> PatternSignal | None:
+    """
+    确认结构重置端点后，若刚收盘突破其后方的递进箱体，则可直接买入（不必回踩）。
+    保护价锚定重置端点（确认的最低点/最高点）。仅 v3。
+    """
+    if rules.rule_version != "v3":
+        return None
+    long_signal = _detect_reset_box_break_on_series(
+        candles_after_structure_reset(candles, rules, PatternSide.LONG, include_equal_box_touches=True),
+        rules,
+        side=PatternSide.LONG,
+    )
+    if long_signal is not None:
+        return long_signal
+    return _detect_reset_box_break_on_series(
+        candles_after_structure_reset(candles, rules, PatternSide.SHORT, include_equal_box_touches=True),
+        rules,
+        side=PatternSide.SHORT,
+    )
+
+
+def _detect_reset_box_break_on_series(
+    candles: list[ClosedCandle],
+    rules: PatternRuleSet,
+    *,
+    side: PatternSide,
+) -> PatternSignal | None:
+    min_lookback = getattr(rules.box, "min_lookback", rules.box.lookback)
+    if len(candles) < min_lookback + 2:
+        return None
+    body = candles[:-1]
+    bounds = evolving_box_bounds(body, rules, side=side)
+    if bounds is None:
+        return None
+    box_low, box_high = bounds
+    prev = candles[-2]
+    latest = candles[-1]
+    avg_volume = sum((c.volume for c in body), Decimal("0")) / Decimal(len(body))
     if avg_volume <= 0:
         return None
-    if breakout.volume < Decimal(str(rules.box.volume_multiple)) * avg_volume:
+    if latest.volume < Decimal(str(rules.box.volume_multiple)) * avg_volume:
         return None
 
-    # 必须严格高于箱体上沿
-    if breakout.close <= box_high:
-        return None
+    if side == PatternSide.LONG:
+        if not (prev.close <= box_high < latest.close):
+            return None
+        return PatternSignal(
+            symbol=latest.symbol,
+            pattern_tag=PatternTag.BOX_BREAKOUT,
+            buy_price=latest.close,
+            projected_price=None,
+            signal_time=latest.close_time,
+            rule_version=rules.rule_version,
+            # 止损用横盘低点，不是结构绝对低点。
+            protective_price=box_low,
+            side=PatternSide.LONG,
+        )
 
+    if not (prev.close >= box_low > latest.close):
+        return None
     return PatternSignal(
-        symbol=breakout.symbol,
-        pattern_tag=PatternTag.BOX_BREAKOUT,
-        buy_price=breakout.close,
+        symbol=latest.symbol,
+        pattern_tag=PatternTag.BOX_BREAKDOWN,
+        buy_price=latest.close,
         projected_price=None,
-        signal_time=breakout.close_time,
+        signal_time=latest.close_time,
         rule_version=rules.rule_version,
+        protective_price=box_high,
+        side=PatternSide.SHORT,
     )
+
+
+def _detect_box_on_series(
+    candles: list[ClosedCandle],
+    rules: PatternRuleSet,
+    *,
+    side: PatternSide | None,
+) -> PatternSignal | None:
+    lookback = rules.box.lookback
+    min_lookback = getattr(rules.box, "min_lookback", lookback)
+    need = (min_lookback if rules.rule_version == "v3" else lookback) + 2
+    if len(candles) < need:
+        return None
+
+    latest = candles[-1]
+    tolerance = Decimal(str(rules.box.retest_tolerance_pct)) / Decimal("100")
+    for bars_after_breakout in range(1, rules.box.retest_max_bars + 1):
+        breakout_idx = len(candles) - 1 - bars_after_breakout
+        if rules.rule_version == "v3":
+            window = candles[:breakout_idx]
+            max_bars = getattr(rules, "structure_reset_lookback", lookback)
+            if len(window) < min_lookback or len(window) > max_bars:
+                continue
+        else:
+            window_start = breakout_idx - lookback
+            if window_start < 0:
+                continue
+            window = candles[window_start:breakout_idx]
+        breakout = candles[breakout_idx]
+
+        if rules.rule_version == "v3":
+            assert side is not None
+            bounds = evolving_box_bounds(window, rules, side=side)
+            if bounds is None:
+                continue
+            box_low, box_high = bounds
+        else:
+            box_low = box_range_low(window, rules)
+            if box_low is None:
+                continue
+            box_high = max(c.high for c in window)
+
+        avg_volume = sum((c.volume for c in window), Decimal("0")) / Decimal(
+            len(window)
+        )
+        if avg_volume <= 0:
+            continue
+        if breakout.volume < Decimal(str(rules.box.volume_multiple)) * avg_volume:
+            continue
+
+        intermediate = candles[breakout_idx + 1 : -1]
+        allow_long = side in (None, PatternSide.LONG)
+        allow_short = side in (None, PatternSide.SHORT)
+
+        upper_retest_low = box_high * (Decimal("1") - tolerance)
+        upper_retest_high = box_high * (Decimal("1") + tolerance)
+        if allow_long and breakout.close > box_high:
+            untouched = not any(
+                c.close <= box_high or c.low <= upper_retest_high
+                for c in intermediate
+            )
+            holds = (
+                upper_retest_low <= latest.low <= upper_retest_high
+                and latest.close > box_high
+            )
+            if untouched and holds:
+                protection = box_low
+                if rules.rule_version == "v3":
+                    lows = extract_strong_pivot_lows(
+                        window,
+                        left=rules.pivot.left,
+                        right=rules.pivot.right,
+                        min_wick_ratio=rules.pivot.min_wick_ratio,
+                    )
+                    if lows:
+                        protection = lows[-1].price
+                return PatternSignal(
+                    symbol=latest.symbol,
+                    pattern_tag=PatternTag.BOX_BREAKOUT,
+                    buy_price=latest.close,
+                    projected_price=None,
+                    signal_time=latest.close_time,
+                    rule_version=rules.rule_version,
+                    protective_price=protection,
+                    side=PatternSide.LONG,
+                )
+
+        lower_retest_low = box_low * (Decimal("1") - tolerance)
+        lower_retest_high = box_low * (Decimal("1") + tolerance)
+        if allow_short and breakout.close < box_low:
+            untouched = not any(
+                c.close >= box_low or c.high >= lower_retest_low
+                for c in intermediate
+            )
+            holds = (
+                lower_retest_low <= latest.high <= lower_retest_high
+                and latest.close < box_low
+            )
+            if untouched and holds:
+                protection = box_high
+                if rules.rule_version == "v3":
+                    highs = extract_strong_pivot_highs(
+                        window,
+                        left=rules.pivot.left,
+                        right=rules.pivot.right,
+                        min_wick_ratio=rules.pivot.min_wick_ratio,
+                    )
+                    if highs:
+                        protection = highs[-1].price
+                return PatternSignal(
+                    symbol=latest.symbol,
+                    pattern_tag=PatternTag.BOX_BREAKDOWN,
+                    buy_price=latest.close,
+                    projected_price=None,
+                    signal_time=latest.close_time,
+                    rule_version=rules.rule_version,
+                    protective_price=protection,
+                    side=PatternSide.SHORT,
+                )
+    return None

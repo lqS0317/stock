@@ -6,8 +6,14 @@ from decimal import Decimal
 
 from paper_observer.config.loader import PatternRuleSet
 from paper_observer.market.models import ClosedCandle
-from paper_observer.patterns.pivots import SwingPivot, extract_pivot_highs, extract_pivot_lows
-from paper_observer.patterns.types import PatternSignal, PatternTag
+from paper_observer.patterns.pivots import (
+    SwingPivot,
+    extract_pivot_highs,
+    extract_pivot_lows,
+    extract_strong_pivot_highs,
+    extract_strong_pivot_lows,
+)
+from paper_observer.patterns.types import PatternSide, PatternSignal, PatternTag
 
 
 def _is_rising(pivots: list[SwingPivot], need: int) -> bool:
@@ -17,16 +23,58 @@ def _is_rising(pivots: list[SwingPivot], need: int) -> bool:
     return all(recent[i].price < recent[i + 1].price for i in range(len(recent) - 1))
 
 
-def _project_pullback(swing_lows: list[SwingPivot], min_lows: int) -> Decimal | None:
-    n = max(2, min_lows)
-    if len(swing_lows) < n:
-        return None
-    recent = swing_lows[-n:]
-    rises = [recent[i].price - recent[i - 1].price for i in range(1, len(recent))]
-    if not rises:
-        return None
-    avg_rise = sum(rises, Decimal("0")) / Decimal(len(rises))
-    return recent[-1].price - avg_rise
+def _is_falling(pivots: list[SwingPivot], need: int) -> bool:
+    if len(pivots) < need:
+        return False
+    recent = pivots[-need:]
+    return all(recent[i].price > recent[i + 1].price for i in range(len(recent) - 1))
+
+
+def _structure_pivots(
+    candles: list[ClosedCandle], rules: PatternRuleSet
+) -> tuple[list[SwingPivot], list[SwingPivot]]:
+    left = rules.pivot.left
+    right = rules.pivot.right
+    if rules.rule_version == "v3":
+        highs = extract_strong_pivot_highs(
+            candles,
+            left=left,
+            right=right,
+            min_wick_ratio=rules.pivot.min_wick_ratio,
+        )
+        lows = extract_strong_pivot_lows(
+            candles,
+            left=left,
+            right=right,
+            min_wick_ratio=rules.pivot.min_wick_ratio,
+        )
+        return highs, lows
+    return (
+        extract_pivot_highs(candles, left=left, right=right),
+        extract_pivot_lows(candles, left=left, right=right),
+    )
+
+
+def _clears_newer_pivot(
+    candles: list[ClosedCandle],
+    rules: PatternRuleSet,
+    *,
+    confirm_idx: int,
+    side: PatternSide,
+) -> bool:
+    """旧结构确认后若又形成普通端点，入场必须先收盘突破该最新端点。"""
+    extractor = (
+        extract_pivot_highs if side == PatternSide.LONG else extract_pivot_lows
+    )
+    pivots = extractor(candles, left=rules.pivot.left, right=rules.pivot.right)
+    newer = [pivot for pivot in pivots if pivot.index > confirm_idx]
+    if not newer:
+        return True
+    latest = candles[-1]
+    barrier = newer[-1].price
+    if side == PatternSide.LONG:
+        return latest.close > barrier
+    return latest.close < barrier
 
 
 def previous_swing_low(
@@ -35,10 +83,7 @@ def previous_swing_low(
     """抬高结构仍成立时，返回最近一个波段低点。"""
     if len(candles) < 10:
         return None
-    left = rules.pivot.left
-    right = rules.pivot.right
-    highs = extract_pivot_highs(candles, left=left, right=right)
-    lows = extract_pivot_lows(candles, left=left, right=right)
+    highs, lows = _structure_pivots(candles, rules)
     min_h = rules.higher_high.min_swing_highs
     min_l = rules.higher_high.min_swing_lows
     if not _is_rising(highs, min_h) or not _is_rising(lows, min_l):
@@ -53,16 +98,15 @@ def detect_higher_high(
     """
     1) 需要足够抬高的摆动高低点；
     2) 收盘突破前高仅确认结构，不买入；
-    3) 预测回踩 = 最新摆动低点 - 最近抬升均值；
-    4) 只有最新一根已收盘 K 线从区间外进入预测价 ±tolerance%（含边界）才买入。
+    3) 回踩区域以确认时的最新摆动低点为中心；
+    4) 回踩棒触及区域且未收破下沿，下一根收盘突破回踩棒高点才买入。
     """
     if len(candles) < 10:
         return None
 
-    left = rules.pivot.left
-    right = rules.pivot.right
-    highs = extract_pivot_highs(candles, left=left, right=right)
-    lows = extract_pivot_lows(candles, left=left, right=right)
+    # 多波段趋势需要左侧端点作背景；只允许当前低点对应的回踩位触发。
+    candles = candles[-rules.higher_high.lookback :]
+    highs, lows = _structure_pivots(candles, rules)
 
     min_h = rules.higher_high.min_swing_highs
     min_l = rules.higher_high.min_swing_lows
@@ -80,6 +124,8 @@ def detect_higher_high(
         prior_lows = [p for p in lows if p.index < i]
         if len(prior_lows) < min_l or not _is_rising(prior_lows, min_l):
             continue
+        if rules.rule_version == "v3" and prior_lows[-1] != lows[-1]:
+            continue
         last_swing_high = prior_highs[-1].price
         if bar.close > last_swing_high:
             confirm_idx = i
@@ -88,30 +134,114 @@ def detect_higher_high(
     if confirm_idx is None:
         return None
 
-    # 确认当下用于投影的抬高低点
+    # 确认当下用于回踩和初始保护的最新抬高低点。
     lows_at_confirm = [p for p in lows if p.index < confirm_idx]
-    projected = _project_pullback(lows_at_confirm, min_l)
-    if projected is None or projected <= 0:
+    if len(lows_at_confirm) < min_l:
+        return None
+    pullback_level = lows_at_confirm[-1].price
+    if pullback_level <= 0:
         return None
 
     tol = Decimal(str(rules.higher_high.pullback_tolerance_pct)) / Decimal("100")
-    low_band = projected * (Decimal("1") - tol)
-    high_band = projected * (Decimal("1") + tol)
+    low_band = pullback_level * (Decimal("1") - tol)
+    high_band = pullback_level * (Decimal("1") + tol)
 
-    # 只在最新一根已收盘 K 线首次进入区间时买入。更早的触价只作历史，不补记。
-    if confirm_idx >= len(candles) - 1:
+    # 最新两根必须依次完成“回踩”和“重新转强”，不补记历史信号。
+    if confirm_idx >= len(candles) - 2:
         return None
     latest = candles[-1]
-    previous = candles[-2]
-    entered = low_band <= latest.close <= high_band
-    already_inside = low_band <= previous.close <= high_band
-    if not entered or already_inside:
+    pullback = candles[-2]
+    touches_band = (
+        low_band <= pullback.low <= high_band
+        if rules.rule_version == "v3"
+        else pullback.low <= high_band and pullback.high >= low_band
+    )
+    holds_band = pullback.close >= low_band
+    turns_up = latest.close > pullback.high and latest.close > pullback_level
+    if not touches_band or not holds_band or not turns_up:
+        return None
+    if not _clears_newer_pivot(
+        candles,
+        rules,
+        confirm_idx=confirm_idx,
+        side=PatternSide.LONG,
+    ):
         return None
     return PatternSignal(
         symbol=latest.symbol,
         pattern_tag=PatternTag.HIGHER_HIGH,
         buy_price=latest.close,
-        projected_price=projected,
+        projected_price=pullback_level,
         signal_time=latest.close_time,
         rule_version=rules.rule_version,
+        protective_price=pullback_level,
+    )
+
+
+def detect_lower_low(
+    candles: list[ClosedCandle],
+    rules: PatternRuleSet,
+) -> PatternSignal | None:
+    """高低点下降：跌破确认后，反弹至最近高点并重新转弱时做空。"""
+    candles = candles[-rules.higher_high.lookback :]
+    if len(candles) < 10:
+        return None
+    highs, lows = _structure_pivots(candles, rules)
+    min_h = rules.higher_high.min_swing_highs
+    min_l = rules.higher_high.min_swing_lows
+    if not _is_falling(highs, min_h) or not _is_falling(lows, min_l):
+        return None
+
+    confirm_idx: int | None = None
+    for i, bar in enumerate(candles):
+        prior_highs = [p for p in highs if p.index < i]
+        prior_lows = [p for p in lows if p.index < i]
+        if not _is_falling(prior_highs, min_h) or not _is_falling(
+            prior_lows, min_l
+        ):
+            continue
+        if rules.rule_version == "v3" and prior_highs[-1] != highs[-1]:
+            continue
+        if bar.close < prior_lows[-1].price:
+            confirm_idx = i
+            break
+    if confirm_idx is None or confirm_idx >= len(candles) - 2:
+        return None
+
+    highs_at_confirm = [p for p in highs if p.index < confirm_idx]
+    if len(highs_at_confirm) < min_h:
+        return None
+    pullback_level = highs_at_confirm[-1].price
+    tolerance = (
+        Decimal(str(rules.higher_high.pullback_tolerance_pct)) / Decimal("100")
+    )
+    low_band = pullback_level * (Decimal("1") - tolerance)
+    high_band = pullback_level * (Decimal("1") + tolerance)
+    rally = candles[-2]
+    latest = candles[-1]
+    touches_band = (
+        low_band <= rally.high <= high_band
+        if rules.rule_version == "v3"
+        else rally.low <= high_band and rally.high >= low_band
+    )
+    holds_band = rally.close <= high_band
+    turns_down = latest.close < rally.low and latest.close < pullback_level
+    if not touches_band or not holds_band or not turns_down:
+        return None
+    if not _clears_newer_pivot(
+        candles,
+        rules,
+        confirm_idx=confirm_idx,
+        side=PatternSide.SHORT,
+    ):
+        return None
+    return PatternSignal(
+        symbol=latest.symbol,
+        pattern_tag=PatternTag.LOWER_LOW,
+        buy_price=latest.close,
+        projected_price=pullback_level,
+        signal_time=latest.close_time,
+        rule_version=rules.rule_version,
+        protective_price=pullback_level,
+        side=PatternSide.SHORT,
     )

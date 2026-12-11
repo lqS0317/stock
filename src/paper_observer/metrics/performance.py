@@ -36,7 +36,6 @@ def candles_after_entry(
         if ct > current:
             continue
         if ot >= entry or ct >= entry:
-            # 买入时刻所在棒及之后：用 close_time >= entry 更稳妥
             if ct >= entry:
                 out.append(c)
     return sorted(out, key=lambda x: x.open_time)
@@ -53,32 +52,47 @@ def compute_metrics(
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
 
-    after = candles_after_entry(candles, buy.entry_time, now=current)
+    entry = buy.entry_time if buy.entry_time.tzinfo else buy.entry_time.replace(tzinfo=timezone.utc)
+    after = candles_after_entry(candles, entry, now=current)
     buy_price = buy.buy_price
     if buy_price <= 0:
         raise ValueError("buy_price must be positive")
 
     if not after:
-        hold = int((current - (buy.entry_time if buy.entry_time.tzinfo else buy.entry_time.replace(tzinfo=timezone.utc))).total_seconds())
+        hold = int((current - entry).total_seconds())
         return PostEntryMetrics(0.0, 0.0, 0.0, max(hold, 0))
 
     latest_close = after[-1].close
     max_high = max(c.high for c in after)
     min_low = min(c.low for c in after)
 
-    floating = float((latest_close - buy_price) / buy_price * Decimal("100"))
-    max_gain = float((max_high - buy_price) / buy_price * Decimal("100"))
-    max_dd = float((min_low - buy_price) / buy_price * Decimal("100"))
-    entry = buy.entry_time if buy.entry_time.tzinfo else buy.entry_time.replace(tzinfo=timezone.utc)
+    if buy.side == "short":
+        floating = float((buy_price - latest_close) / buy_price * Decimal("100"))
+        max_gain = float((buy_price - min_low) / buy_price * Decimal("100"))
+        max_dd = float((buy_price - max_high) / buy_price * Decimal("100"))
+    else:
+        floating = float((latest_close - buy_price) / buy_price * Decimal("100"))
+        max_gain = float((max_high - buy_price) / buy_price * Decimal("100"))
+        max_dd = float((min_low - buy_price) / buy_price * Decimal("100"))
     hold = int((current - entry).total_seconds())
     return PostEntryMetrics(floating, max_gain, max_dd, max(hold, 0))
 
 
-def price_change_pct(buy_price: Decimal, last_price: Decimal) -> float:
+def price_change_pct(
+    buy_price: Decimal,
+    last_price: Decimal,
+    *,
+    side: str = "long",
+) -> float:
     """当前价相对买入价的涨跌幅，单位是百分比。"""
     if buy_price <= 0:
         raise ValueError("buy_price must be positive")
-    return float((last_price - buy_price) / buy_price * Decimal("100"))
+    delta = (
+        buy_price - last_price
+        if side == "short"
+        else last_price - buy_price
+    )
+    return float(delta / buy_price * Decimal("100"))
 
 
 def format_hold_duration(seconds: int) -> str:

@@ -1,0 +1,329 @@
+"""币安 U 本位主网签名交易客户端（仅 live_trading 使用）。"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import re
+import time
+from decimal import Decimal
+from typing import Any, Callable
+from urllib.parse import urlencode
+
+import requests
+
+from paper_observer.market.binance_um import DEFAULT_BASE_URL, _retry_after_seconds
+from paper_observer.market.quantity import quantize_to_step, quantity_from_quote
+from paper_observer.patterns.types import PatternSide
+
+logger = logging.getLogger("paper_observer.trading")
+
+_SYMBOL_RE = re.compile(r"^[A-Z0-9]{2,32}$")
+_MAX_RATE_LIMIT_ATTEMPTS = 3
+_MAX_RETRY_AFTER_SECONDS = 120.0
+
+
+class SymbolFilters:
+    def __init__(self, *, tick_size: Decimal, step_size: Decimal, min_qty: Decimal) -> None:
+        self.tick_size = tick_size
+        self.step_size = step_size
+        self.min_qty = min_qty
+
+
+class BinanceUMTradingClient:
+    """主网签名 REST。密钥只用于请求头/签名，不写日志。"""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        api_secret: str,
+        base_url: str = DEFAULT_BASE_URL,
+        session: requests.Session | None = None,
+        timeout: float = 10.0,
+        clock_ms: Callable[[], int] | None = None,
+        sleeper: Callable[[float], None] | None = None,
+    ) -> None:
+        if not api_key or not api_secret:
+            raise ValueError("api_key and api_secret are required")
+        self.base_url = base_url.rstrip("/")
+        self._api_key = api_key
+        self._api_secret = api_secret
+        self.session = session or requests.Session()
+        self.timeout = timeout
+        self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
+        self._sleep = sleeper or time.sleep
+        self._filters: dict[str, SymbolFilters] = {}
+        self._hedge_mode: bool | None = None
+
+    def ensure_symbol_ready(self, symbol: str, *, leverage: int, margin_type: str) -> None:
+        self._validate_symbol(symbol)
+        self.set_margin_type(symbol, margin_type)
+        self.set_leverage(symbol, leverage)
+
+    def set_leverage(self, symbol: str, leverage: int) -> None:
+        self._signed_request(
+            "POST",
+            "/fapi/v1/leverage",
+            {"symbol": symbol, "leverage": leverage},
+        )
+
+    def set_margin_type(self, symbol: str, margin_type: str) -> None:
+        try:
+            self._signed_request(
+                "POST",
+                "/fapi/v1/marginType",
+                {"symbol": symbol, "marginType": margin_type},
+            )
+        except requests.HTTPError as exc:
+            # -4046 表示保证金模式未变化，可忽略。
+            body = _safe_error_body(exc.response)
+            if "-4046" in body or "No need to change margin type" in body:
+                return
+            raise
+
+    def is_hedge_mode(self) -> bool:
+        if self._hedge_mode is None:
+            payload = self._signed_request("GET", "/fapi/v1/positionSide/dual", {})
+            mode = payload.get("dualSidePosition")
+            if not isinstance(mode, bool):
+                raise ValueError("invalid position mode")
+            self._hedge_mode = mode
+        return self._hedge_mode
+
+    def get_filters(self, symbol: str) -> SymbolFilters:
+        self._validate_symbol(symbol)
+        if symbol in self._filters:
+            return self._filters[symbol]
+        resp = self.session.get(
+            f"{self.base_url}/fapi/v1/exchangeInfo",
+            params={"symbol": symbol},
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        rows = payload.get("symbols") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("exchangeInfo missing symbol")
+        filters = rows[0].get("filters") if isinstance(rows[0], dict) else None
+        if not isinstance(filters, list):
+            raise ValueError("exchangeInfo missing filters")
+        tick = step = min_qty = None
+        for item in filters:
+            if not isinstance(item, dict):
+                continue
+            if item.get("filterType") == "PRICE_FILTER":
+                tick = Decimal(str(item["tickSize"]))
+            elif item.get("filterType") == "LOT_SIZE":
+                step = Decimal(str(item["stepSize"]))
+                min_qty = Decimal(str(item["minQty"]))
+        if tick is None or step is None or min_qty is None:
+            raise ValueError("symbol filters incomplete")
+        parsed = SymbolFilters(tick_size=tick, step_size=step, min_qty=min_qty)
+        self._filters[symbol] = parsed
+        return parsed
+
+    def place_market_entry(
+        self,
+        *,
+        symbol: str,
+        side: PatternSide,
+        quote_usdt: Decimal,
+        ref_price: Decimal,
+    ) -> tuple[str, Decimal, Decimal]:
+        """市价开仓。返回 (order_id, avg_price, qty)。"""
+        filters = self.get_filters(symbol)
+        qty = quantity_from_quote(
+            quote_usdt=quote_usdt,
+            price=ref_price,
+            step_size=filters.step_size,
+            min_qty=filters.min_qty,
+        )
+        params: dict[str, Any] = {
+            "symbol": symbol,
+            "side": "BUY" if side == PatternSide.LONG else "SELL",
+            "type": "MARKET",
+            "quantity": _decimal_str(qty),
+        }
+        if self.is_hedge_mode():
+            params["positionSide"] = "LONG" if side == PatternSide.LONG else "SHORT"
+        payload = self._signed_request("POST", "/fapi/v1/order", params)
+        order_id = str(payload.get("orderId") or "")
+        avg = Decimal(str(payload.get("avgPrice") or ref_price))
+        if avg <= 0:
+            avg = ref_price
+        filled = Decimal(str(payload.get("executedQty") or qty))
+        if not order_id or filled <= 0:
+            raise ValueError("market entry failed")
+        return order_id, avg, filled
+
+    def place_market_exit(
+        self, *, symbol: str, side: PatternSide, quantity: Decimal
+    ) -> Decimal:
+        """只减指定仓位；单向模式强制 reduceOnly，双向模式指定被平的一腿。"""
+        self._validate_symbol(symbol)
+        if not quantity.is_finite() or quantity <= 0:
+            raise ValueError("invalid close quantity")
+        params = {
+            "symbol": symbol, "type": "MARKET", "quantity": _decimal_str(quantity),
+            "side": "SELL" if side == PatternSide.LONG else "BUY",
+            "newOrderRespType": "RESULT",
+        }
+        if self.is_hedge_mode():
+            params["positionSide"] = side.value.upper()
+        else:
+            params["reduceOnly"] = "true"
+        result = self._signed_request("POST", "/fapi/v1/order", params)
+        avg = Decimal(str(result.get("avgPrice") or "0"))
+        if result.get("status") != "FILLED" or not avg.is_finite() or avg <= 0:
+            raise ValueError("market exit fill not confirmed")
+        return avg
+
+    def place_stop_market(
+        self,
+        *,
+        symbol: str,
+        side: PatternSide,
+        stop_price: Decimal,
+        quantity: Decimal,
+    ) -> str:
+        """挂保护止损。多头卖出止损，空头买入止损。"""
+        filters = self.get_filters(symbol)
+        px = quantize_to_step(stop_price, filters.tick_size)
+        qty = quantize_to_step(quantity, filters.step_size)
+        if px <= 0 or qty <= 0:
+            raise ValueError("invalid stop price or quantity")
+        params: dict[str, Any] = {
+            "symbol": symbol,
+            "side": "SELL" if side == PatternSide.LONG else "BUY",
+            "type": "STOP_MARKET",
+            "stopPrice": _decimal_str(px),
+            "quantity": _decimal_str(qty),
+            "reduceOnly": "true",
+            "workingType": "MARK_PRICE",
+            "timeInForce": "GTC",
+        }
+        if self.is_hedge_mode():
+            params["positionSide"] = "LONG" if side == PatternSide.LONG else "SHORT"
+            params.pop("reduceOnly", None)
+        payload = self._signed_request("POST", "/fapi/v1/order", params)
+        order_id = str(payload.get("orderId") or "")
+        if not order_id:
+            raise ValueError("stop order missing id")
+        return order_id
+
+    def cancel_order(self, *, symbol: str, order_id: str) -> None:
+        try:
+            self._signed_request(
+                "DELETE",
+                "/fapi/v1/order",
+                {"symbol": symbol, "orderId": order_id},
+            )
+        except requests.HTTPError as exc:
+            body = _safe_error_body(exc.response)
+            # 已成交/已取消时视为成功，避免卡死改单。
+            if any(code in body for code in ("-2011", "-2013", "Unknown order")):
+                logger.info("stop order already gone symbol=%s", symbol)
+                return
+            raise
+
+    def replace_stop(
+        self,
+        *,
+        symbol: str,
+        side: PatternSide,
+        stop_price: Decimal,
+        quantity: Decimal,
+        previous_order_id: str | None,
+    ) -> str:
+        if previous_order_id:
+            self.cancel_order(symbol=symbol, order_id=previous_order_id)
+        return self.place_stop_market(
+            symbol=symbol,
+            side=side,
+            stop_price=stop_price,
+            quantity=quantity,
+        )
+
+    def position_amount(self, *, symbol: str, side: PatternSide) -> Decimal:
+        rows = self._signed_request("GET", "/fapi/v2/positionRisk", {"symbol": symbol})
+        if not isinstance(rows, list):
+            raise ValueError("positionRisk payload invalid")
+        hedge = self.is_hedge_mode()
+        want = "LONG" if side == PatternSide.LONG else "SHORT"
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("symbol")) != symbol:
+                continue
+            if row.get("positionSide") != (want if hedge else "BOTH"):
+                continue
+            amt = Decimal(str(row["positionAmt"]))
+            if not amt.is_finite():
+                raise ValueError("invalid position amount")
+            if not hedge:
+                if side == PatternSide.LONG:
+                    return max(amt, Decimal("0"))
+                return abs(min(amt, Decimal("0")))
+            return abs(amt)
+        raise ValueError("positionRisk missing requested position")
+
+    def _signed_request(self, method: str, path: str, params: dict[str, Any]) -> Any:
+        payload = dict(params)
+        payload["timestamp"] = self._clock_ms()
+        payload.setdefault("recvWindow", 5000)
+        query = urlencode(payload, doseq=True)
+        signature = hmac.new(
+            self._api_secret.encode("utf-8"),
+            query.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        signed_query = f"{query}&signature={signature}"
+        url = f"{self.base_url}{path}?{signed_query}"
+        headers = {"X-MBX-APIKEY": self._api_key}
+        for attempt in range(_MAX_RATE_LIMIT_ATTEMPTS):
+            resp = self.session.request(method, url, headers=headers, timeout=self.timeout)
+            status = resp.status_code
+            if type(status) is int and status in (429, 418):
+                delay = min(_retry_after_seconds(resp), _MAX_RETRY_AFTER_SECONDS)
+                logger.warning("binance trading rate limit status=%s", status)
+                self._sleep(delay)
+                if status == 418 or attempt == _MAX_RATE_LIMIT_ATTEMPTS - 1:
+                    resp.raise_for_status()
+                continue
+            if status >= 400:
+                # 不把完整 URL（含签名）打进日志。
+                logger.error(
+                    "binance trading error method=%s path=%s status=%s body=%s",
+                    method,
+                    path,
+                    status,
+                    _safe_error_body(resp)[:300],
+                )
+                resp.raise_for_status()
+            if not resp.content:
+                return {}
+            return resp.json()
+        raise RuntimeError("trading rate limit retries exhausted")
+
+    @staticmethod
+    def _validate_symbol(symbol: str) -> None:
+        if _SYMBOL_RE.fullmatch(symbol) is None:
+            raise ValueError("invalid symbol")
+
+
+def _decimal_str(value: Decimal) -> str:
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _safe_error_body(resp: requests.Response | None) -> str:
+    if resp is None:
+        return ""
+    try:
+        return resp.text or ""
+    except Exception:
+        return ""

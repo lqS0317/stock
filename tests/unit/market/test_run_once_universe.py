@@ -8,28 +8,41 @@ from paper_observer.config.loader import load_config
 from paper_observer.scheduler.runner import run_once
 
 
-def _config(tmp_path: Path, symbols_yaml: str):
+def _config(tmp_path: Path, symbols_yaml: str, *, hot_top: int = 0):
     example = Path("config/local.example.yaml").read_text(encoding="utf-8")
     text = example.replace("data/paper_observer.db", str(tmp_path / "obs.db"))
     text = text.replace("symbols: []", symbols_yaml)
     text = text.replace("request_delay_ms: 200", "request_delay_ms: 0")
+    text = text.replace("hot_symbols_top: 40", f"hot_symbols_top: {hot_top}")
     local = tmp_path / "local.yaml"
     local.write_text(text, encoding="utf-8")
     return load_config(local)
 
 
-def test_run_once_scans_full_usdt_perpetual_market_when_symbols_empty(tmp_path: Path):
-    config = _config(tmp_path, "symbols: []")
+def test_run_once_scans_nothing_when_symbols_empty(tmp_path: Path):
+    config = _config(tmp_path, "symbols: []", hot_top=0)
     client = MagicMock()
-    client.list_usdt_perpetuals.return_value = ["ADAUSDT", "BTCUSDT"]
+
+    assert run_once(config, client=client) == 0
+    client.list_usdt_perpetuals.assert_not_called()
+    client.fetch_klines.assert_not_called()
+
+
+def test_run_once_merges_manual_and_hot_symbols(tmp_path: Path):
+    config = _config(tmp_path, "symbols: [MYUSDT]", hot_top=2)
+    client = MagicMock()
+    client.list_usdt_perpetuals.return_value = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+    client.fetch_24hr_tickers.return_value = [
+        {"symbol": "ETHUSDT", "count": 200},
+        {"symbol": "BTCUSDT", "count": 300},
+        {"symbol": "SOLUSDT", "count": 100},
+    ]
     client.fetch_klines.side_effect = ValueError("offline")
 
     assert run_once(config, client=client) == 0
-    client.list_usdt_perpetuals.assert_called_once()
-    assert {call.args[0] for call in client.fetch_klines.call_args_list} == {
-        "ADAUSDT",
-        "BTCUSDT",
-    }
+    scanned = {call.args[0] for call in client.fetch_klines.call_args_list}
+    assert scanned == {"MYUSDT", "BTCUSDT", "ETHUSDT"}
+    client.list_usdt_perpetuals.assert_called_with(include_tradifi=False)
 
 
 def test_run_once_keeps_explicit_symbol_subset(tmp_path: Path):

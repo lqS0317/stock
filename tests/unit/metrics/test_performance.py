@@ -47,3 +47,22 @@ def test_metrics_from_closed_candles_ignore_forming():
     assert abs(metrics.max_gain_pct - 10.0) < 1e-9
     assert abs(metrics.max_drawdown_pct - (-5.0)) < 1e-9
     assert metrics.hold_duration_seconds > 0
+
+
+def test_short_metrics_invert_price_change_and_extremes():
+    entry = datetime(2026, 3, 1, tzinfo=timezone.utc)
+    buy = _buy(entry)
+    buy = SimulatedBuy(**{**buy.__dict__, "side": "short"})
+    candle = make_candle(
+        "BTCUSDT",
+        entry,
+        open_="100",
+        high="110",
+        low="90",
+        close="95",
+        volume="1",
+    )
+    metrics = compute_metrics(buy, [candle], now=candle.close_time)
+    assert metrics.floating_change_pct == 5.0
+    assert metrics.max_gain_pct == 10.0
+    assert metrics.max_drawdown_pct == -10.0
