@@ -9,11 +9,10 @@ metrics on a localhost page. No real orders.
 See `specs/002-usdtm-paper-observer/quickstart.md`.
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
 cp config/local.example.yaml config/local.yaml
-PYTHONPATH=src pytest -q
+make setup
+make start
+make status
 ```
 
 Bind host must remain `127.0.0.1`.

@@ -1,0 +1,13 @@
+.git
+.cursor
+.specify
+.venv
+__pycache__
+.pytest_cache
+agent-tools
+data
+tests
+specs
+.env*
+config/local.yaml
+*.log

@@ -11,14 +11,14 @@ SCANNER_PID := $(RUN_DIR)/scanner.pid
 WEB_LOG := $(LOG_DIR)/web.log
 SCANNER_LOG := $(LOG_DIR)/scanner.log
 
-.PHONY: help setup install init-env db-up db-stop db-status \
+.PHONY: help setup install init-env build db-up db-stop db-status \
 	start stop restart web-start web-stop scanner-start scanner-stop \
 	status logs web-logs scanner-logs run-once test
 
 help:
 	@echo "用法: make <命令> [CONFIG=config/live.yaml]"
 	@echo ""
-	@echo "  setup         创建虚拟环境、安装依赖、初始化 PostgreSQL"
+	@echo "  setup         初始化环境并构建 Docker 镜像"
 	@echo "  db-up         启动 PostgreSQL"
 	@echo "  db-stop       停止 PostgreSQL（保留数据）"
 	@echo "  db-status     查看 PostgreSQL 状态"
@@ -32,27 +32,32 @@ help:
 	@echo "  run-once      执行一轮扫描"
 	@echo "  test          运行全部测试"
 
-setup: install init-env db-up
+setup: init-env build db-up
 
 install:
 	@test -x .venv/bin/python || python3 -m venv .venv
 	@.venv/bin/pip install -r requirements.txt
 
 init-env:
-	@$(PYTHON) scripts/init_postgres_env.py
+	@python3 scripts/init_postgres_env.py
+
+build:
+	@docker compose build web scanner
 
 db-up:
-	@docker compose up -d postgres
+	@CONFIG_FILE="$(CONFIG)" docker compose up -d postgres
 
 db-stop:
-	@docker compose stop postgres
+	@CONFIG_FILE="$(CONFIG)" docker compose stop postgres
 
 db-status:
-	@docker compose ps postgres
+	@CONFIG_FILE="$(CONFIG)" docker compose ps postgres
 
-start: web-start scanner-start
+start: db-up
+	@CONFIG_FILE="$(CONFIG)" docker compose up -d --build web scanner
 
-stop: scanner-stop web-stop
+stop:
+	@CONFIG_FILE="$(CONFIG)" docker compose stop scanner web
 
 restart: stop start
 
@@ -139,39 +144,16 @@ scanner-stop:
 	fi
 
 status:
-	@printf "PostgreSQL: "; \
-	if docker compose ps --status running postgres 2>/dev/null | grep -q postgres; then \
-		echo "运行中"; \
-	else \
-		echo "未运行"; \
-	fi
-	@printf "Web: "; \
-	if [ -f "$(WEB_PID)" ] && kill -0 "$$(cat "$(WEB_PID)")" 2>/dev/null; then \
-		echo "运行中 PID=$$(cat "$(WEB_PID)")"; \
-	else \
-		echo "未运行"; \
-	fi
-	@printf "扫描器: "; \
-	if [ -f "$(SCANNER_PID)" ] && kill -0 "$$(cat "$(SCANNER_PID)")" 2>/dev/null; then \
-		echo "运行中 PID=$$(cat "$(SCANNER_PID)")"; \
-	else \
-		echo "未运行"; \
-	fi
+	@CONFIG_FILE="$(CONFIG)" docker compose ps
 
 logs:
-	@mkdir -p "$(LOG_DIR)"
-	@touch "$(WEB_LOG)" "$(SCANNER_LOG)"
-	@tail -n 100 -F "$(WEB_LOG)" "$(SCANNER_LOG)"
+	@CONFIG_FILE="$(CONFIG)" docker compose logs -f --tail=100 web scanner
 
 web-logs:
-	@mkdir -p "$(LOG_DIR)"
-	@touch "$(WEB_LOG)"
-	@tail -n 100 -F "$(WEB_LOG)"
+	@CONFIG_FILE="$(CONFIG)" docker compose logs -f --tail=100 web
 
 scanner-logs:
-	@mkdir -p "$(LOG_DIR)"
-	@touch "$(SCANNER_LOG)"
-	@tail -n 100 -F "$(SCANNER_LOG)"
+	@CONFIG_FILE="$(CONFIG)" docker compose logs -f --tail=100 scanner
 
 run-once:
 	@env PYTHONPATH="$(PYTHONPATH)" "$(PYTHON)" -m paper_observer.cli run-once \

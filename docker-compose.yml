@@ -1,3 +1,23 @@
+x-app: &app
+  build:
+    context: .
+  restart: unless-stopped
+  env_file:
+    - .env.postgres
+  # 应用仍只绑定 127.0.0.1；host 网络让容器访问同机 PostgreSQL。
+  network_mode: host
+  volumes:
+    - type: bind
+      source: ${CONFIG_FILE:-./config/local.yaml}
+      target: /app/config/runtime.yaml
+      read_only: true
+    - type: bind
+      source: ./data
+      target: /app/data
+  depends_on:
+    postgres:
+      condition: service_healthy
+
 services:
   postgres:
     image: postgres:17-alpine
@@ -17,6 +37,26 @@ services:
     volumes:
       - paper_observer_postgres:/var/lib/postgresql/data
       - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+
+  web:
+    <<: *app
+    command:
+      - python
+      - -m
+      - paper_observer.cli
+      - serve
+      - --config
+      - config/runtime.yaml
+
+  scanner:
+    <<: *app
+    command:
+      - python
+      - -m
+      - paper_observer.cli
+      - schedule
+      - --config
+      - config/runtime.yaml
 
 volumes:
   paper_observer_postgres:
