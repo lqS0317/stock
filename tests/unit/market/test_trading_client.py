@@ -63,6 +63,49 @@ def test_signed_request_classifies_insufficient_margin():
         client.is_hedge_mode()
 
 
+def test_ensure_symbol_ready_caps_leverage_to_exchange_maximum():
+    client = BinanceUMTradingClient(
+        api_key="key",
+        api_secret="secret",
+        session=MagicMock(),
+    )
+    client.max_leverage = MagicMock(return_value=50)
+    client.set_margin_type = MagicMock()
+    client.set_leverage = MagicMock()
+
+    actual = client.ensure_symbol_ready(
+        "XRPUSDT",
+        leverage=120,
+        margin_type="ISOLATED",
+        auto_cap_leverage=True,
+    )
+
+    assert actual == 50
+    client.max_leverage.assert_called_once_with("XRPUSDT")
+    client.set_leverage.assert_called_once_with("XRPUSDT", 50)
+
+
+def test_max_leverage_reads_highest_exchange_bracket():
+    client = BinanceUMTradingClient(
+        api_key="key",
+        api_secret="secret",
+        session=MagicMock(),
+    )
+    client._signed_request = MagicMock(
+        return_value=[
+            {
+                "symbol": "XRPUSDT",
+                "brackets": [
+                    {"bracket": 1, "initialLeverage": 75},
+                    {"bracket": 2, "initialLeverage": 50},
+                ],
+            }
+        ]
+    )
+
+    assert client.max_leverage("XRPUSDT") == 75
+
+
 def test_replace_stop_places_new_algo_before_cancelling_previous():
     session = MagicMock()
 

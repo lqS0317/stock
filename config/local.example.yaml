@@ -35,6 +35,8 @@ api_key: ""
 api_secret: ""
 # 开仓杠杆，1 到 125。建议先用 1 倍验证全流程。
 leverage: 1
+# true：配置杠杆超过币对上限时，自动使用该币对支持的最高值。
+auto_cap_leverage: true
 # ISOLATED 逐仓，CROSSED 全仓。
 margin_type: ISOLATED
 

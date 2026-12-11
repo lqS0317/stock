@@ -74,10 +74,53 @@ class BinanceUMTradingClient:
         self._filters: dict[str, SymbolFilters] = {}
         self._hedge_mode: bool | None = None
 
-    def ensure_symbol_ready(self, symbol: str, *, leverage: int, margin_type: str) -> None:
+    def ensure_symbol_ready(
+        self,
+        symbol: str,
+        *,
+        leverage: int,
+        margin_type: str,
+        auto_cap_leverage: bool = True,
+    ) -> int:
         self._validate_symbol(symbol)
+        actual_leverage = leverage
+        if auto_cap_leverage:
+            actual_leverage = min(leverage, self.max_leverage(symbol))
         self.set_margin_type(symbol, margin_type)
-        self.set_leverage(symbol, leverage)
+        self.set_leverage(symbol, actual_leverage)
+        logger.info(
+            "leverage ready %s requested=%s actual=%s",
+            symbol,
+            leverage,
+            actual_leverage,
+        )
+        return actual_leverage
+
+    def max_leverage(self, symbol: str) -> int:
+        """查询币对当前可设置的最高杠杆；异常响应失败关闭。"""
+        self._validate_symbol(symbol)
+        payload = self._signed_request(
+            "GET",
+            "/fapi/v1/leverageBracket",
+            {"symbol": symbol},
+        )
+        rows = payload if isinstance(payload, list) else [payload]
+        for row in rows:
+            if not isinstance(row, dict) or str(row.get("symbol") or "") != symbol:
+                continue
+            brackets = row.get("brackets")
+            if not isinstance(brackets, list):
+                break
+            values = [
+                item.get("initialLeverage")
+                for item in brackets
+                if isinstance(item, dict)
+                and type(item.get("initialLeverage")) is int
+                and 1 <= item["initialLeverage"] <= 125
+            ]
+            if values:
+                return max(values)
+        raise ValueError("leverageBracket missing valid maximum")
 
     def set_leverage(self, symbol: str, leverage: int) -> None:
         self._signed_request(

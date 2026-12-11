@@ -179,6 +179,17 @@ def test_leverage_and_margin_type_are_bounded(tmp_path: Path):
         load_config(local)
 
 
+def test_auto_cap_leverage_defaults_true_and_must_be_boolean(tmp_path: Path):
+    example = Path("config/local.example.yaml").read_text(encoding="utf-8")
+    local = tmp_path / "local.yaml"
+    local.write_text(example, encoding="utf-8")
+    assert load_config(local).auto_cap_leverage is True
+
+    local.write_text(example + '\nauto_cap_leverage: "maybe"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="auto_cap_leverage"):
+        load_config(local)
+
+
 def test_buy_quote_usdt_must_be_positive(tmp_path: Path):
     example = Path("config/local.example.yaml").read_text(encoding="utf-8")
     local = tmp_path / "local.yaml"

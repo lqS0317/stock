@@ -64,6 +64,7 @@ class LiveExecutor:
             signal.symbol,
             leverage=self.config.leverage,
             margin_type=self.config.margin_type,
+            auto_cap_leverage=self.config.auto_cap_leverage,
         )
         entry_id, fill_price, qty = self._place_entry_with_retry(
             conn=conn,

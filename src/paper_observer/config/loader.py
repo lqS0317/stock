@@ -89,6 +89,7 @@ class AppConfig:
     api_key: str
     api_secret: str
     leverage: int
+    auto_cap_leverage: bool
     margin_type: str
     max_open_per_side: int = 0
     hot_symbols_top: int = 0
@@ -313,6 +314,9 @@ def load_config(path: Path | str) -> AppConfig:
         raise ValueError("fetch_concurrency must be an int from 1 to 10")
 
     live_trading, api_key, api_secret, leverage, margin_type = _load_trading(raw)
+    auto_cap_leverage = raw.get("auto_cap_leverage", True)
+    if not isinstance(auto_cap_leverage, bool):
+        raise ValueError("auto_cap_leverage must be true or false")
     load_dotenv(Path(__file__).resolve().parents[3] / ".env.postgres")
     database_env = (
         "PAPER_OBSERVER_LIVE_DATABASE_URL"
@@ -395,6 +399,7 @@ def load_config(path: Path | str) -> AppConfig:
         api_key=api_key,
         api_secret=api_secret,
         leverage=leverage,
+        auto_cap_leverage=auto_cap_leverage,
         margin_type=margin_type,
         max_open_per_side=max_open_raw,
         hot_symbols_top=hot_top,
