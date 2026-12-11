@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import logging
 import re
 import time
@@ -27,6 +28,10 @@ _MAX_RETRY_AFTER_SECONDS = 120.0
 
 class AmbiguousOrderResult(RuntimeError):
     """请求已发送，但响应无法证明订单是否成功。"""
+
+
+class InsufficientMarginError(RuntimeError):
+    """可用保证金不足，交易所明确拒绝了开仓。"""
 
 
 class SymbolFilters:
@@ -415,13 +420,18 @@ class BinanceUMTradingClient:
                     resp.raise_for_status()
                 continue
             if status >= 400:
+                body = _safe_error_body(resp)
+                if _binance_error_code(body) == -2019:
+                    raise InsufficientMarginError(
+                        "available margin is insufficient"
+                    )
                 # 不把完整 URL（含签名）打进日志。
                 logger.error(
                     "binance trading error method=%s path=%s status=%s body=%s",
                     method,
                     path,
                     status,
-                    _safe_error_body(resp)[:300],
+                    body[:300],
                 )
                 resp.raise_for_status()
             if not resp.content:
@@ -449,3 +459,14 @@ def _safe_error_body(resp: requests.Response | None) -> str:
         return resp.text or ""
     except Exception:
         return ""
+
+
+def _binance_error_code(body: str) -> int | None:
+    try:
+        payload = json.loads(body)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    code = payload.get("code")
+    return code if type(code) is int else None

@@ -10,6 +10,7 @@ import requests
 from paper_observer.market.trading_client import (
     AmbiguousOrderResult,
     BinanceUMTradingClient,
+    InsufficientMarginError,
 )
 from paper_observer.patterns.types import PatternSide
 
@@ -43,6 +44,23 @@ def test_signed_request_uses_hmac_and_api_key_header():
     assert kwargs["headers"]["X-MBX-APIKEY"] == "key"
     # 日志/断言里不出现 secret 明文以外的误用：secret 仅用于计算。
     assert "secret" not in args[1]
+
+
+def test_signed_request_classifies_insufficient_margin():
+    session = MagicMock()
+    resp = MagicMock()
+    resp.status_code = 400
+    resp.text = '{"code":-2019,"msg":"Margin is insufficient."}'
+    session.request.return_value = resp
+    client = BinanceUMTradingClient(
+        api_key="key",
+        api_secret="secret",
+        session=session,
+        clock_ms=lambda: 1_700_000_000_000,
+    )
+
+    with pytest.raises(InsufficientMarginError):
+        client.is_hedge_mode()
 
 
 def test_replace_stop_places_new_algo_before_cancelling_previous():

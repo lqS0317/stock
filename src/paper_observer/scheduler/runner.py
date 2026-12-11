@@ -15,6 +15,7 @@ from paper_observer.config.loader import AppConfig
 from paper_observer.journal import store as journal_store
 from paper_observer.journal.models import SimulatedBuy
 from paper_observer.market.binance_um import BinanceUMPublicClient
+from paper_observer.market.trading_client import InsufficientMarginError
 from paper_observer.metrics.performance import compute_metrics
 from paper_observer.market.models import ClosedCandle
 from paper_observer.market.poller import require_closed_contiguous
@@ -37,6 +38,30 @@ from paper_observer.notify.notifier import Notifier
 from paper_observer.trading.live_executor import LiveExecutor
 
 logger = logging.getLogger("paper_observer.scheduler")
+_INSUFFICIENT_BALANCE_COOLDOWN_SECONDS = 600.0
+
+
+class InsufficientBalanceGuard:
+    """余额不足后暂停新开仓；持仓同步和止损管理不受影响。"""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        cooldown_seconds: float = _INSUFFICIENT_BALANCE_COOLDOWN_SECONDS,
+    ) -> None:
+        self._clock = clock
+        self._cooldown_seconds = cooldown_seconds
+        self._blocked_until = 0.0
+
+    def is_blocked(self) -> bool:
+        return self._clock() < self._blocked_until
+
+    def block(self) -> bool:
+        if self.is_blocked():
+            return False
+        self._blocked_until = self._clock() + self._cooldown_seconds
+        return True
 
 
 def _build_notifier(config: AppConfig) -> Notifier | None:
@@ -138,6 +163,7 @@ def process_symbol_candles(
     live: LiveExecutor | None = None,
     notifier: Notifier | None = None,
     htf_candles: list[ClosedCandle] | None = None,
+    balance_guard: InsufficientBalanceGuard | None = None,
 ) -> list[int]:
     """处理单符号 K 线；返回新插入的 buy id 列表。"""
     closed = require_closed_contiguous(
@@ -221,10 +247,26 @@ def process_symbol_candles(
             )
             continue
         if live is not None:
+            if balance_guard is not None and balance_guard.is_blocked():
+                logger.info("skip %s: insufficient-balance cooldown active", signal.symbol)
+                continue
             try:
                 opened = live.open_with_stop(
                     conn, signal, protective_price=initial_protection
                 )
+            except InsufficientMarginError:
+                first_failure = (
+                    balance_guard.block() if balance_guard is not None else True
+                )
+                logger.warning(
+                    "live open skipped %s: insufficient margin", signal.symbol
+                )
+                if first_failure:
+                    _notify(
+                        notifier,
+                        "live open paused for 10 minutes: insufficient USDT margin",
+                    )
+                break
             except Exception as exc:
                 error_name = type(exc).__name__
                 logger.error("live open failed %s: %s", signal.symbol, error_name)
@@ -400,6 +442,7 @@ def run_once(
     live: LiveExecutor | None = None,
     notifier: Notifier | None = None,
     hot_cache: HotUniverseCache | None = None,
+    balance_guard: InsufficientBalanceGuard | None = None,
 ) -> int:
     """执行一轮检测；返回新插入笔数。"""
     conn = journal_store.connect(config.database_url)
@@ -413,6 +456,7 @@ def run_once(
             live=live,
             notifier=notifier,
             hot_cache=hot_cache,
+            balance_guard=balance_guard or InsufficientBalanceGuard(),
         )
     finally:
         conn.close()
@@ -427,6 +471,7 @@ def _run_once_connected(
     live: LiveExecutor | None = None,
     notifier: Notifier | None = None,
     hot_cache: HotUniverseCache | None = None,
+    balance_guard: InsufficientBalanceGuard | None = None,
 ) -> int:
     total = 0
     executor = live
@@ -461,6 +506,7 @@ def _run_once_connected(
                     now=now,
                     live=executor,
                     notifier=alerts,
+                    balance_guard=balance_guard,
                 )
             )
         return total
@@ -492,7 +538,13 @@ def _run_once_connected(
         config.fetch_concurrency,
     )
     total += _scan_symbols(
-        conn, config, um, symbols, live=executor, notifier=alerts
+        conn,
+        config,
+        um,
+        symbols,
+        live=executor,
+        notifier=alerts,
+        balance_guard=balance_guard,
     )
     return total
 
@@ -505,6 +557,7 @@ def _scan_symbols(
     *,
     live: LiveExecutor | None = None,
     notifier: Notifier | None = None,
+    balance_guard: InsufficientBalanceGuard | None = None,
 ) -> int:
     """并发拉取 K 线，回到当前线程后再写数据库。"""
     interval = config.rules.interval
@@ -581,6 +634,7 @@ def _scan_symbols(
                     live=live,
                     notifier=notifier,
                     htf_candles=htf_by_symbol.get(symbol),
+                    balance_guard=balance_guard,
                 )
             )
         except Exception as exc:
@@ -599,9 +653,14 @@ def schedule_loop(
     delay = sleeper if sleeper is not None else time.sleep
     if run_cycle is None:
         hot_cache = HotUniverseCache()
+        balance_guard = InsufficientBalanceGuard()
 
         def cycle(current: AppConfig) -> int:
-            return run_once(current, hot_cache=hot_cache)
+            return run_once(
+                current,
+                hot_cache=hot_cache,
+                balance_guard=balance_guard,
+            )
     else:
         cycle = run_cycle
     while True:
