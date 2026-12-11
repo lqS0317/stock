@@ -7,7 +7,7 @@
     body {
       font-family: ui-sans-serif, system-ui, sans-serif;
       margin: 2rem;
-      background: #fff;
+      background: #f8fafc;
       color: #1a1a1a;
     }
     h1 { font-size: 1.25rem; margin: 0 0 0.25rem; }
@@ -54,8 +54,9 @@
     }
     .tabs button.active { background: #1a1a1a; color: #fff; border-color: #1a1a1a; }
     .pnl-box {
-      border: 2px solid #d00000;
-      color: #d00000;
+      border: 2px solid #64748b;
+      color: #334155;
+      background: #f1f5f9;
       padding: 0.7rem 0.9rem;
       margin: 0 0 1rem;
       display: flex;
@@ -63,10 +64,36 @@
       flex-wrap: wrap;
       font-weight: 600;
     }
+    .pnl-box.tone-positive {
+      border-color: #16a34a;
+      color: #166534;
+      background: #ecfdf5;
+    }
+    .pnl-box.tone-negative {
+      border-color: #dc2626;
+      color: #991b1b;
+      background: #fef2f2;
+    }
+    .pnl-positive { color: #166534; }
+    .pnl-negative { color: #b91c1c; }
+    .pnl-neutral { color: #475569; }
     .table-wrap { overflow-x: auto; }
-    table { border-collapse: collapse; width: 100%; min-width: 1400px; }
+    table { border-collapse: collapse; width: 100%; min-width: 1400px; background: #fff; }
     th, td { border: 1px solid #ccc; padding: 0.4rem 0.6rem; text-align: left; color: #1a1a1a; white-space: nowrap; }
     th { background: #f4f4f4; }
+    .trade-row.pnl-positive td { color: #166534; background: #ecfdf5; }
+    .trade-row.pnl-negative td { color: #b91c1c; background: #fef2f2; }
+    .trade-row.pnl-neutral td { background: #f8fafc; }
+    .sort-button {
+      border: 0;
+      background: transparent;
+      color: inherit;
+      cursor: pointer;
+      font: inherit;
+      font-weight: 700;
+      padding: 0;
+    }
+    .sort-button:hover, .sort-button:focus-visible { text-decoration: underline; }
   </style>
 </head>
 <body>
@@ -94,11 +121,11 @@
     <button type="button" data-panel="stop">止损卖出（{{ stop_rows|length }}）</button>
     <button type="button" data-panel="take">止盈卖出（{{ take_rows|length }}）</button>
   </div>
-  <div class="pnl-box">
+  <div class="pnl-box tone-{{ open_pnl_tone }}">
     <span>浮动总盈亏</span>
-    <span data-pnl="open">当前持仓 {{ open_pnl }} USDT</span>
-    <span data-pnl="stop" hidden>止损卖出 {{ stop_pnl }} USDT</span>
-    <span data-pnl="take" hidden>止盈卖出 {{ take_pnl }} USDT</span>
+    <span data-pnl="open" class="pnl-{{ open_pnl_tone }}" data-tone="{{ open_pnl_tone }}">当前持仓 {{ open_pnl }} USDT</span>
+    <span data-pnl="stop" class="pnl-{{ stop_pnl_tone }}" data-tone="{{ stop_pnl_tone }}" hidden>止损卖出 {{ stop_pnl }} USDT</span>
+    <span data-pnl="take" class="pnl-{{ take_pnl_tone }}" data-tone="{{ take_pnl_tone }}" hidden>止盈卖出 {{ take_pnl }} USDT</span>
   </div>
   <p class="note">仅纸面记录，不构成投资建议。未平仓时按方向计算浮动涨跌幅；多头收盘跌破保护价、空头收盘突破保护价时平仓。止盈止损按方向判断，总盈亏按开仓金额乘涨跌幅计算。</p>
 
@@ -117,7 +144,11 @@
         <th>保护价</th>
         <th>平仓价（卖出价）</th>
         <th>平仓时间（卖出时间）</th>
-        <th>浮动涨跌幅 %</th>
+        <th>
+          <button type="button" class="sort-button" data-sort-key="floating-change" data-sort-direction="desc" aria-sort="descending">
+            浮动涨跌幅 % <span aria-hidden="true">↓</span>
+          </button>
+        </th>
         <th>最高涨幅 %</th>
         <th>最大回撤 %</th>
         <th>持有时长</th>
@@ -127,7 +158,7 @@
     </thead>
     <tbody>
       {% for row in rows %}
-      <tr>
+      <tr class="trade-row {{ row.pnl_class }}" data-sort-value="{{ row.sort_value }}">
         <td>{{ row.symbol }}</td>
         <td>{{ row.side }}</td>
         <td>{{ row.pattern_tag }}</td>
@@ -169,6 +200,30 @@
         document.querySelectorAll("[data-pnl]").forEach((item) => {
           item.hidden = item.dataset.pnl !== name;
         });
+        const activePnl = document.querySelector(`[data-pnl="${name}"]`);
+        const pnlBox = document.querySelector(".pnl-box");
+        pnlBox.classList.remove("tone-positive", "tone-negative", "tone-neutral");
+        pnlBox.classList.add(`tone-${activePnl.dataset.tone}`);
+      });
+    });
+
+    document.querySelectorAll("[data-sort-key='floating-change']").forEach((button) => {
+      button.addEventListener("click", () => {
+        const table = button.closest("table");
+        const body = table.querySelector("tbody");
+        const rows = Array.from(body.querySelectorAll("tr[data-sort-value]"));
+        const direction = button.dataset.sortDirection === "desc" ? "asc" : "desc";
+        rows.sort((left, right) => {
+          const a = Number.parseFloat(left.dataset.sortValue);
+          const b = Number.parseFloat(right.dataset.sortValue);
+          if (Number.isNaN(a)) return 1;
+          if (Number.isNaN(b)) return -1;
+          return direction === "asc" ? a - b : b - a;
+        });
+        rows.forEach((row) => body.appendChild(row));
+        button.dataset.sortDirection = direction;
+        button.setAttribute("aria-sort", direction === "asc" ? "ascending" : "descending");
+        button.querySelector("[aria-hidden]").textContent = direction === "asc" ? "↑" : "↓";
       });
     });
   </script>

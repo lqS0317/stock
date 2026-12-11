@@ -66,8 +66,13 @@ def test_get_root_contains_required_columns(tmp_path: Path):
         assert col in html
     assert "箱体突破" in html
     assert "当前持仓 +5.2500 USDT" in html
-    assert 'data-pnl="stop" hidden' in html
-    assert 'data-pnl="take" hidden' in html
+    assert 'data-sort-key="floating-change"' in html
+    assert 'data-sort-value="5.2500"' in html
+    assert 'class="trade-row pnl-positive"' in html
+    assert 'data-pnl="open" class="pnl-positive"' in html
+    assert 'data-tone="positive"' in html
+    assert 'data-pnl="stop" class="pnl-neutral"' in html
+    assert 'data-pnl="take" class="pnl-neutral"' in html
     assert ">100<" in html
     assert "105.25" in html
     assert "5.2500" in html
@@ -143,6 +148,9 @@ def test_page_splits_open_stop_and_take_profit(tmp_path: Path):
     assert "当前持仓 0.0000 USDT" in html
     assert "止损卖出 -10.0000 USDT" in html
     assert "止盈卖出 +10.0000 USDT" in html
+    assert 'data-pnl="stop" class="pnl-negative"' in html
+    assert 'data-pnl="take" class="pnl-positive"' in html
+    assert 'data-sort-direction="desc"' in html
     assert open_at < html.index("BTCUSDT") < stop_at
     assert stop_at < html.index("ETHUSDT") < take_at
     assert html.index("SOLUSDT") > take_at

@@ -55,6 +55,8 @@ def _render_entries_page(config, conn) -> str:
             end = end.replace(tzinfo=timezone.utc)
         hold_seconds = max(int((end - entry).total_seconds()), 0)
         change_price = str(buy.sell_price) if closed else prices.get(buy.symbol)
+        floating_change = _floating_change(buy, change_price, metrics)
+        pnl_tone = _pnl_tone(floating_change)
         row = {
                 "symbol": buy.symbol,
                 "side": _SIDE_LABELS.get(buy.side, buy.side),
@@ -70,7 +72,12 @@ def _render_entries_page(config, conn) -> str:
                 ),
                 "sell_price": str(buy.sell_price) if buy.sell_price is not None else _MISSING,
                 "sell_time": _format_entry_time(buy.sell_time) if buy.sell_time else _MISSING,
-                "floating_change_pct": _floating_change(buy, change_price, metrics),
+                "floating_change_pct": floating_change,
+                "pnl_class": f"pnl-{pnl_tone}",
+                "pnl_tone": pnl_tone,
+                "sort_value": (
+                    floating_change if floating_change != _MISSING else ""
+                ),
                 "max_gain_pct": str(metrics["max_gain_pct"]) if metrics else _MISSING,
                 "max_drawdown_pct": (
                     str(metrics["max_drawdown_pct"]) if metrics else _MISSING
@@ -89,6 +96,9 @@ def _render_entries_page(config, conn) -> str:
             take_rows.append(row)
         else:
             stop_rows.append(row)
+    open_rows = _sort_rows_by_pnl(open_rows)
+    stop_rows = _sort_rows_by_pnl(stop_rows)
+    take_rows = _sort_rows_by_pnl(take_rows)
     default_quote = config.buy_quote_usdt
     universe = store.get_scan_universe(conn) or {
         "manual_symbols": list(config.symbols),
@@ -97,14 +107,20 @@ def _render_entries_page(config, conn) -> str:
         "refreshed_at": None,
     }
     template = _TEMPLATE_PATH.read_text(encoding="utf-8")
+    open_total = _sum_pnl(open_rows, default_quote)
+    stop_total = _sum_pnl(stop_rows, default_quote)
+    take_total = _sum_pnl(take_rows, default_quote)
     return render_template_string(
         template,
         open_rows=open_rows,
         stop_rows=stop_rows,
         take_rows=take_rows,
-        open_pnl=_format_pnl(_sum_pnl(open_rows, default_quote)),
-        stop_pnl=_format_pnl(_sum_pnl(stop_rows, default_quote)),
-        take_pnl=_format_pnl(_sum_pnl(take_rows, default_quote)),
+        open_pnl=_format_pnl(open_total),
+        stop_pnl=_format_pnl(stop_total),
+        take_pnl=_format_pnl(take_total),
+        open_pnl_tone=_decimal_tone(open_total),
+        stop_pnl_tone=_decimal_tone(stop_total),
+        take_pnl_tone=_decimal_tone(take_total),
         manual_symbols=universe["manual_symbols"],
         hot_symbols=universe["hot_symbols"],
         scan_count=len(universe["scan_symbols"]),
@@ -130,6 +146,34 @@ def _sum_pnl(rows: list[dict[str, str]], default_quote: Decimal) -> Decimal:
 def _format_pnl(total: Decimal) -> str:
     sign = "+" if total > 0 else ""
     return f"{sign}{total:.4f}"
+
+
+def _pnl_tone(value: str) -> str:
+    if value == _MISSING:
+        return "neutral"
+    try:
+        return _decimal_tone(Decimal(value))
+    except InvalidOperation:
+        return "neutral"
+
+
+def _decimal_tone(value: Decimal) -> str:
+    if value > 0:
+        return "positive"
+    if value < 0:
+        return "negative"
+    return "neutral"
+
+
+def _sort_rows_by_pnl(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    return sorted(
+        rows,
+        key=lambda row: (
+            row["sort_value"] != "",
+            Decimal(row["sort_value"]) if row["sort_value"] else Decimal("-Infinity"),
+        ),
+        reverse=True,
+    )
 
 
 def _floating_change(buy: SimulatedBuy, last_price: str | None, metrics) -> str:
