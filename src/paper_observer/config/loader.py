@@ -70,6 +70,8 @@ class NotifyConfig:
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     lark_webhook_url: str = ""
+    dingtalk_webhook_url: str = ""
+    dingtalk_secret: str = ""
 
 
 @dataclass(frozen=True)
@@ -376,7 +378,11 @@ def load_config(path: Path | str) -> AppConfig:
             )
         if margin_type != "ISOLATED":
             raise ValueError("margin_type must be ISOLATED when live_trading is true")
-        if not (notify.telegram_bot_token or notify.lark_webhook_url):
+        if not (
+            notify.telegram_bot_token
+            or notify.lark_webhook_url
+            or notify.dingtalk_webhook_url
+        ):
             raise ValueError("notify is required when live_trading is true")
 
     return AppConfig(
@@ -429,14 +435,26 @@ def _load_notify(raw: Any) -> NotifyConfig:
     token = str(raw.get("telegram_bot_token") or "").strip()
     chat_id = str(raw.get("telegram_chat_id") or "").strip()
     lark = str(raw.get("lark_webhook_url") or "").strip()
+    dingtalk = str(raw.get("dingtalk_webhook_url") or "").strip()
+    dingtalk_secret = str(raw.get("dingtalk_secret") or "").strip()
     if bool(token) != bool(chat_id):
         raise ValueError("telegram_bot_token and telegram_chat_id must be set together")
     if lark:
         from paper_observer.notify.notifier import _validate_lark_webhook
 
         lark = _validate_lark_webhook(lark)
+    if bool(dingtalk) != bool(dingtalk_secret):
+        raise ValueError(
+            "dingtalk_webhook_url and dingtalk_secret must be set together"
+        )
+    if dingtalk:
+        from paper_observer.notify.notifier import _validate_dingtalk_webhook
+
+        dingtalk = _validate_dingtalk_webhook(dingtalk)
     return NotifyConfig(
         telegram_bot_token=token,
         telegram_chat_id=chat_id,
         lark_webhook_url=lark,
+        dingtalk_webhook_url=dingtalk,
+        dingtalk_secret=dingtalk_secret,
     )

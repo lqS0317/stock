@@ -40,9 +40,12 @@ auto_cap_leverage: true
 # ISOLATED 逐仓，CROSSED 全仓。
 margin_type: ISOLATED
 
-# 失败通知：可只配 Telegram、只配飞书，或两个都配。留空则不推送。
+# 运行通知：可同时配置多个渠道。实盘会推送开仓、平仓及异常。
 # 飞书机器人 Webhook 仅允许 open.feishu.cn / open.larksuite.com。
+# 钉钉机器人必须开启“加签”，Webhook 与 SEC 开头的密钥需同时填写。
 notify:
   telegram_bot_token: ""
   telegram_chat_id: ""
   lark_webhook_url: ""
+  dingtalk_webhook_url: ""
+  dingtalk_secret: ""

@@ -66,13 +66,19 @@ class InsufficientBalanceGuard:
 
 def _build_notifier(config: AppConfig) -> Notifier | None:
     n = config.notify
-    if not (n.telegram_bot_token or n.lark_webhook_url):
+    if not (
+        n.telegram_bot_token
+        or n.lark_webhook_url
+        or n.dingtalk_webhook_url
+    ):
         return None
     try:
         return Notifier(
             telegram_bot_token=n.telegram_bot_token,
             telegram_chat_id=n.telegram_chat_id,
             lark_webhook_url=n.lark_webhook_url,
+            dingtalk_webhook_url=n.dingtalk_webhook_url,
+            dingtalk_secret=n.dingtalk_secret,
         )
     except ValueError as exc:
         logger.error("notify config invalid: %s", exc)
@@ -83,7 +89,7 @@ def _notify(notifier: Notifier | None, message: str) -> None:
     if notifier is None:
         return
     try:
-        notifier.notify_failure(message)
+        notifier.notify(message)
     except Exception as exc:
         logger.error("notify dispatch failed: %s", type(exc).__name__)
 
@@ -281,6 +287,14 @@ def process_symbol_candles(
             _save_metrics(conn, opened.buy, closed, now)
             inserted_ids.append(opened.buy.id)
             open_sides.add(opened.buy.side)
+            _notify(
+                notifier,
+                (
+                    f"live opened {signal.symbol} {signal.side.value} "
+                    f"price={opened.fill_price} qty={opened.quantity} "
+                    f"stop={initial_protection}"
+                ),
+            )
             continue
         buy = journal_store.insert_simulated_buy(
             conn, signal, quote_usdt=config.buy_quote_usdt
@@ -354,6 +368,13 @@ def _maybe_sell(
                     live.client.cancel_order(symbol=buy.symbol, order_id=buy.stop_order_id)
                 journal_store.close_simulated_buy(conn, buy.id, sell_price=latest.close,
                                                   sell_time=close_time)
+                _notify(
+                    notifier,
+                    (
+                        f"live position closed {buy.symbol} {buy.side} "
+                        f"detected_price={latest.close}"
+                    ),
+                )
                 return True
             live.ensure_stop(conn, buy)
             buy = journal_store.get_buy_by_id(conn, buy.id) or buy
