@@ -125,7 +125,7 @@ def test_box_missing_bars_fixture_still_detects_or_is_handled_upstream():
     assert len(candles) >= 2
 
 
-def test_v3_box_breakdown_retest_emits_short_signal():
+def test_v3_box_breakdown_retest_does_not_emit_stale_signal():
     rules = load_rules(Path("config/rules/v3.yaml"))
     long_candles = build_box_series(lookback=60, strong_highs=True)
     last = long_candles[-1]
@@ -141,11 +141,7 @@ def test_v3_box_breakdown_retest_emits_short_signal():
         )
     )
     signal = detect_box_breakout(mirror_candles(long_candles), rules)
-    assert signal is not None
-    assert signal.pattern_tag == PatternTag.BOX_BREAKDOWN
-    assert signal.side == PatternSide.SHORT
-    assert signal.buy_price == Decimal("98.70")
-    assert signal.protective_price == Decimal("100.50")
+    assert signal is None
 
 
 def test_evolving_box_raises_high_but_keeps_old_low_without_new_structure():

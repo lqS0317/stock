@@ -188,22 +188,13 @@ def detect_box_breakout(
     rules: PatternRuleSet,
 ) -> PatternSignal | None:
     """
-    在已收盘连续 K 线上检测箱体突破后的首次有效回踩。
-    v3 从结构重置点之后计算；突破本身不买入。
+    旧版策略：在箱体突破后的首次有效回踩入场。
+
+    v3 只交易当前收盘对结构的直接突破，不补开历史突破后的回踩；
+    直接突破由 detect_reset_box_break 处理。
     """
     if rules.rule_version == "v3":
-        long_signal = _detect_box_on_series(
-            candles_after_structure_reset(candles, rules, PatternSide.LONG, include_equal_box_touches=True),
-            rules,
-            side=PatternSide.LONG,
-        )
-        if long_signal is not None:
-            return long_signal
-        return _detect_box_on_series(
-            candles_after_structure_reset(candles, rules, PatternSide.SHORT, include_equal_box_touches=True),
-            rules,
-            side=PatternSide.SHORT,
-        )
+        return None
     return _detect_box_on_series(candles, rules, side=None)
 
 
