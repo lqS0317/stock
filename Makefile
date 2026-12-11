@@ -13,6 +13,7 @@ SCANNER_LOG := $(LOG_DIR)/scanner.log
 
 .PHONY: help setup install init-env build db-up db-stop db-status \
 	start stop restart web-start web-stop scanner-start scanner-stop \
+	restart-web restart-scanner restart-service \
 	status logs web-logs scanner-logs run-once test
 
 help:
@@ -25,6 +26,9 @@ help:
 	@echo "  start         启动 Web 和扫描器"
 	@echo "  stop          停止 Web 和扫描器"
 	@echo "  restart       重启 Web 和扫描器"
+	@echo "  restart-web   只重建并重启 Web"
+	@echo "  restart-scanner 只重建并重启扫描器"
+	@echo "  restart-service SERVICE=web|scanner|postgres"
 	@echo "  status        查看服务状态"
 	@echo "  logs          持续查看 Web 和扫描器日志"
 	@echo "  web-logs      持续查看 Web 日志"
@@ -60,6 +64,19 @@ stop:
 	@CONFIG_FILE="$(CONFIG)" docker compose stop scanner web
 
 restart: stop start
+
+restart-web:
+	@CONFIG_FILE="$(CONFIG)" docker compose up -d --build --force-recreate --no-deps web
+
+restart-scanner:
+	@CONFIG_FILE="$(CONFIG)" docker compose up -d --build --force-recreate --no-deps scanner
+
+restart-service:
+	@case "$(SERVICE)" in \
+		web|scanner|postgres) ;; \
+		*) echo "SERVICE 必须是 web、scanner 或 postgres"; exit 2 ;; \
+	esac
+	@CONFIG_FILE="$(CONFIG)" docker compose up -d --build --force-recreate --no-deps "$(SERVICE)"
 
 web-start:
 	@mkdir -p "$(RUN_DIR)" "$(LOG_DIR)"
