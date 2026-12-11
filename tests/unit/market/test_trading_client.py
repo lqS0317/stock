@@ -235,6 +235,11 @@ def test_list_open_positions_normalizes_one_way_sides():
     client._hedge_mode = False
     client._signed_request = MagicMock(
         return_value=[
+            {
+                "symbol": "BTCUSDT_261225",
+                "positionSide": "BOTH",
+                "positionAmt": "0",
+            },
             {"symbol": "BTCUSDT", "positionSide": "BOTH", "positionAmt": "0.5"},
             {"symbol": "ETHUSDT", "positionSide": "BOTH", "positionAmt": "-2"},
             {"symbol": "SOLUSDT", "positionSide": "BOTH", "positionAmt": "0"},

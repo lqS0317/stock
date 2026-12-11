@@ -361,13 +361,13 @@ class BinanceUMTradingClient:
             if not isinstance(row, dict):
                 continue
             symbol = str(row.get("symbol") or "")
-            if _SYMBOL_RE.fullmatch(symbol) is None:
-                raise ValueError("positionRisk contains invalid symbol")
             amount = Decimal(str(row.get("positionAmt") or "0"))
             if not amount.is_finite():
                 raise ValueError("invalid position amount")
             if amount == 0:
                 continue
+            if _SYMBOL_RE.fullmatch(symbol) is None:
+                raise ValueError("positionRisk contains invalid symbol")
             if hedge:
                 raw_side = str(row.get("positionSide") or "")
                 if raw_side not in {"LONG", "SHORT"}:
