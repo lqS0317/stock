@@ -370,8 +370,6 @@ def load_config(path: Path | str) -> AppConfig:
             )
         if not symbols:
             raise ValueError("symbols must not be empty when live_trading is true")
-        if leverage != 1:
-            raise ValueError("leverage must be 1 when live_trading is true")
         if margin_type != "ISOLATED":
             raise ValueError("margin_type must be ISOLATED when live_trading is true")
         if not (notify.telegram_bot_token or notify.lark_webhook_url):
