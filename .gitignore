@@ -17,6 +17,8 @@ config/local.yaml
 data/*.db
 data/*.db-*
 data/*.lock
+data/run/
+data/logs/
 *.log
 .idea/
 .vscode/
