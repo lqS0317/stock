@@ -106,6 +106,40 @@ def test_max_leverage_reads_highest_exchange_bracket():
     assert client.max_leverage("XRPUSDT") == 75
 
 
+def test_get_filters_selects_requested_symbol_from_full_exchange_info():
+    session = MagicMock()
+    response = session.get.return_value
+    response.json.return_value = {
+        "symbols": [
+            {
+                "symbol": "BTCUSDT",
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
+                    {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
+                ],
+            },
+            {
+                "symbol": "IOTXUSDT",
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.0000010"},
+                    {"filterType": "LOT_SIZE", "stepSize": "1", "minQty": "1"},
+                ],
+            },
+        ]
+    }
+    client = BinanceUMTradingClient(
+        api_key="key",
+        api_secret="secret",
+        session=session,
+    )
+
+    filters = client.get_filters("IOTXUSDT")
+
+    assert filters.tick_size == Decimal("0.0000010")
+    assert filters.step_size == Decimal("1")
+    assert filters.min_qty == Decimal("1")
+
+
 def test_replace_stop_places_new_algo_before_cancelling_previous():
     session = MagicMock()
 
@@ -129,6 +163,7 @@ def test_replace_stop_places_new_algo_before_cancelling_previous():
     info.json.return_value = {
         "symbols": [
             {
+                "symbol": "BTCUSDT",
                 "filters": [
                     {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
                     {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},

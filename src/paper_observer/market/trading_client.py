@@ -166,7 +166,17 @@ class BinanceUMTradingClient:
         rows = payload.get("symbols") if isinstance(payload, dict) else None
         if not isinstance(rows, list) or not rows:
             raise ValueError("exchangeInfo missing symbol")
-        filters = rows[0].get("filters") if isinstance(rows[0], dict) else None
+        symbol_row = next(
+            (
+                row
+                for row in rows
+                if isinstance(row, dict) and row.get("symbol") == symbol
+            ),
+            None,
+        )
+        if symbol_row is None:
+            raise ValueError("exchangeInfo missing requested symbol")
+        filters = symbol_row.get("filters")
         if not isinstance(filters, list):
             raise ValueError("exchangeInfo missing filters")
         tick = step = min_qty = None
