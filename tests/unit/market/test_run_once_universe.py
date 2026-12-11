@@ -136,6 +136,23 @@ def test_live_trading_accepts_configured_leverage(tmp_path: Path):
     assert load_config(local).leverage == 3
 
 
+def test_live_trading_accepts_hot_universe(tmp_path: Path):
+    example = Path("config/local.example.yaml").read_text(encoding="utf-8")
+    text = (
+        example.replace("symbols: []", "symbols: [XRPUSDT]")
+        .replace("live_trading: false", "live_trading: true")
+        .replace('api_key: ""', 'api_key: "k"')
+        .replace('api_secret: ""', 'api_secret: "s"')
+        .replace("max_open_per_side: 0", "max_open_per_side: 1")
+        .replace('telegram_bot_token: ""', 'telegram_bot_token: "test-token"')
+        .replace('telegram_chat_id: ""', 'telegram_chat_id: "test-chat"')
+    )
+    local = tmp_path / "live.yaml"
+    local.write_text(text, encoding="utf-8")
+
+    assert load_config(local).hot_symbols_top == 40
+
+
 def test_live_trading_rejects_unsafe_unbounded_configuration(tmp_path: Path):
     example = Path("config/local.example.yaml").read_text(encoding="utf-8")
     text = (
@@ -147,7 +164,7 @@ def test_live_trading_rejects_unsafe_unbounded_configuration(tmp_path: Path):
     local = tmp_path / "local.yaml"
     local.write_text(text, encoding="utf-8")
 
-    with pytest.raises(ValueError, match="hot_symbols_top"):
+    with pytest.raises(ValueError, match="max_open_per_side"):
         load_config(local)
 
 

@@ -362,14 +362,14 @@ def load_config(path: Path | str) -> AppConfig:
     ):
         raise ValueError("hot_symbols_refresh_seconds must be an int >= 60")
     if live_trading:
-        if hot_top != 0:
-            raise ValueError("hot_symbols_top must be 0 when live_trading is true")
         if max_open_raw <= 0:
             raise ValueError(
                 "max_open_per_side must be positive when live_trading is true"
             )
-        if not symbols:
-            raise ValueError("symbols must not be empty when live_trading is true")
+        if not symbols and hot_top == 0:
+            raise ValueError(
+                "symbols or hot_symbols_top is required when live_trading is true"
+            )
         if margin_type != "ISOLATED":
             raise ValueError("margin_type must be ISOLATED when live_trading is true")
         if not (notify.telegram_bot_token or notify.lark_webhook_url):
