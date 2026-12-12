@@ -30,3 +30,4 @@ class PatternSignal:
     rule_version: str
     protective_price: Decimal | None = None
     side: PatternSide = PatternSide.LONG
+    strong_structure: bool = False

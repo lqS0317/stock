@@ -88,40 +88,42 @@ def test_short_protective_price_starts_above_entry_and_only_moves_down():
     ) == Decimal("103")
 
 
-def test_long_profit_step_locks_half_percent_for_each_full_percent_gain():
+def test_long_profit_step_locks_entry_only_after_two_percent():
     assert profit_step_protective_price(
         buy_price=Decimal("100"),
-        latest_price=Decimal("100.99"),
+        latest_price=Decimal("101.99"),
         side=PatternSide.LONG,
     ) is None
     assert profit_step_protective_price(
         buy_price=Decimal("100"),
-        latest_price=Decimal("101"),
+        latest_price=Decimal("102"),
         side=PatternSide.LONG,
-    ) == Decimal("100.5")
+    ) == Decimal("100")
     assert profit_step_protective_price(
         buy_price=Decimal("100"),
-        latest_price=Decimal("102.99"),
+        latest_price=Decimal("104"),
         side=PatternSide.LONG,
-    ) == Decimal("101.0")
+    ) == Decimal("100")
 
 
-def test_short_profit_step_is_symmetric():
+def test_short_profit_step_locks_entry_only_after_two_percent():
     assert profit_step_protective_price(
         buy_price=Decimal("100"),
-        latest_price=Decimal("99.01"),
+        latest_price=Decimal("98.01"),
         side=PatternSide.SHORT,
     ) is None
     assert profit_step_protective_price(
         buy_price=Decimal("100"),
-        latest_price=Decimal("99"),
+        latest_price=Decimal("98"),
         side=PatternSide.SHORT,
-    ) == Decimal("99.5")
+    ) == Decimal("100")
     assert profit_step_protective_price(
         buy_price=Decimal("100"),
-        latest_price=Decimal("97.2"),
+        latest_price=Decimal("96"),
         side=PatternSide.SHORT,
-    ) == Decimal("99.0")
+    ) == Decimal("100")
+
+
 def test_v3_intermediate_higher_low_does_not_raise_protective_without_new_structure():
     """中间更高强低点单独出现时，不抬保护价。"""
     from datetime import datetime, timezone

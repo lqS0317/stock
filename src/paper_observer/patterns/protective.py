@@ -30,12 +30,7 @@ def profit_step_protective_price(
     latest_price: Decimal,
     side: PatternSide = PatternSide.LONG,
 ) -> Decimal | None:
-    """
-    每满 1% 浮盈，将保护价锁到 0.5% 的对应档位。
-
-    例如多头 +2.x% 时锁定 +1%；空头 -2.x% 时锁定 -1%。
-    未达到首个 1% 档位时不产生候选。
-    """
+    """浮盈满 2% 后把保护价锁到开仓价。未满 2% 不产生候选，之后不再按百分比上移。"""
     if buy_price <= 0:
         return None
     direction = PatternSide(side)
@@ -43,13 +38,9 @@ def profit_step_protective_price(
         profit_pct = (latest_price - buy_price) / buy_price * Decimal("100")
     else:
         profit_pct = (buy_price - latest_price) / buy_price * Decimal("100")
-    full_steps = int(profit_pct)
-    if full_steps < 1:
+    if profit_pct < Decimal("2"):
         return None
-    locked_pct = Decimal(full_steps) * Decimal("0.5") / Decimal("100")
-    if direction == PatternSide.LONG:
-        return buy_price * (Decimal("1") + locked_pct)
-    return buy_price * (Decimal("1") - locked_pct)
+    return buy_price
 
 
 def advance_protective_price(
@@ -162,7 +153,7 @@ def _v3_box_break_anchor(
     rules: PatternRuleSet,
     direction: PatternSide,
 ) -> Decimal | None:
-    """仅在「刚收盘突破」递进箱体的那一根，返回该箱体结构端点。"""
+    """仅在「刚收盘突破」递进箱体的那一根，返回前面这段结构的极值。"""
     min_lookback = getattr(rules.box, "min_lookback", rules.box.lookback)
     if len(window) < min_lookback + 2:
         return None
@@ -178,13 +169,13 @@ def _v3_box_break_anchor(
         and prev.close <= box_high
         and latest.close > box_high
     ):
-        return box_low
+        return min(candle.low for candle in body)
     if (
         direction == PatternSide.SHORT
         and prev.close >= box_low
         and latest.close < box_low
     ):
-        return box_high
+        return max(candle.high for candle in body)
     return None
 
 

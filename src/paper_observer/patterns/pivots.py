@@ -150,7 +150,24 @@ def candles_after_structure_reset(
     *,
     include_equal_box_touches: bool = False,
 ) -> list[ClosedCandle]:
-    """从最近确认的同侧强拐点截取结构，不要求刷新窗口极值。"""
+    """从最近有效的同侧结构点截取；相邻局部分形不会直接重置结构。"""
+    windows = structure_windows_after_resets(
+        candles,
+        rules,
+        side,
+        include_equal_box_touches=include_equal_box_touches,
+    )
+    return windows[0] if windows else []
+
+
+def structure_windows_after_resets(
+    candles: list[ClosedCandle],
+    rules: "PatternRuleSet",
+    side: "PatternSide",
+    *,
+    include_equal_box_touches: bool = False,
+) -> list[list[ClosedCandle]]:
+    """按新到旧返回有效结构点窗口。交易只使用第一个已经成形的结构。"""
     from paper_observer.patterns.types import PatternSide
 
     if not candles:
@@ -164,17 +181,47 @@ def candles_after_structure_reset(
         pivots = extract_strong_pivot_lows(
             search, left=left, right=right, min_wick_ratio=wick
         )
+        opposites = extract_strong_pivot_highs(
+            search, left=left, right=right, min_wick_ratio=wick
+        )
     else:
         pivots = extract_strong_pivot_highs(
             search, left=left, right=right, min_wick_ratio=wick
         )
+        opposites = extract_strong_pivot_lows(
+            search, left=left, right=right, min_wick_ratio=wick
+        )
     if not pivots:
-        return search
-    anchor = pivots[-1]
-    if include_equal_box_touches:
-        # 同价反复触碰仍是同一箱沿；只为验证箱体保留连续同价触点。
-        for earlier in reversed(pivots[:-1]):
-            if earlier.price != anchor.price:
-                break
-            anchor = earlier
-    return search[anchor.index :]
+        return [search]
+
+    min_bars = max(1, int(rules.reclaim.min_wave_leg_bars))
+    structural = [pivots[0]]
+    for candidate in pivots[1:]:
+        previous = structural[-1]
+        recent = search[max(0, candidate.index - min_bars) : candidate.index]
+        if side == PatternSide.LONG:
+            new_extreme = bool(recent) and candidate.price < min(c.low for c in recent)
+        else:
+            new_extreme = bool(recent) and candidate.price > max(c.high for c in recent)
+        separated = candidate.index - previous.index >= min_bars
+        has_opposite = any(
+            previous.index < pivot.index < candidate.index for pivot in opposites
+        )
+        if new_extreme or (separated and has_opposite):
+            structural.append(candidate)
+
+    windows: list[list[ClosedCandle]] = []
+    for position in range(len(structural) - 1, -1, -1):
+        anchor = structural[position]
+        if include_equal_box_touches:
+            # 同价反复触碰仍是同一箱沿；保留相邻的同价结构触点。
+            while (
+                position > 0
+                and structural[position - 1].price == anchor.price
+            ):
+                position -= 1
+                anchor = structural[position]
+        window = search[anchor.index :]
+        if not windows or windows[-1][0] is not window[0]:
+            windows.append(window)
+    return windows

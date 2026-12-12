@@ -143,21 +143,33 @@ def detect_signals(
     return filter_signals_by_htf_bias(signals, htf_candles, config.rules)
 
 
+def open_quote_usdt(config: AppConfig, signal: PatternSignal) -> Decimal:
+    """普通结构用基础金额；强结构走势乘配置倍数。"""
+    if signal.strong_structure:
+        return config.buy_quote_usdt * config.strong_structure_quote_multiple
+    return config.buy_quote_usdt
+
+
 def _protective_distance_ok(
     buy_price: Decimal,
     protective: Decimal,
     side: PatternSide,
     min_pct: float,
+    max_pct: float = 0.0,
 ) -> bool:
-    """保护价相对进场至少拉开 min_pct；0 表示不检查。"""
-    if min_pct <= 0 or buy_price <= 0:
+    """保护价相对进场距离需落在 [min_pct, max_pct] 内；0 表示不检查该边界。"""
+    if (min_pct <= 0 and max_pct <= 0) or buy_price <= 0:
         return True
     if side == PatternSide.LONG and protective >= buy_price:
         return False
     if side == PatternSide.SHORT and protective <= buy_price:
         return False
     dist_pct = abs(buy_price - protective) / buy_price * Decimal("100")
-    return dist_pct >= Decimal(str(min_pct))
+    if min_pct > 0 and dist_pct < Decimal(str(min_pct)):
+        return False
+    if max_pct > 0 and dist_pct > Decimal(str(max_pct)):
+        return False
+    return True
 
 
 def process_symbol_candles(
@@ -245,20 +257,33 @@ def process_symbol_candles(
             initial_protection,
             signal.side,
             config.rules.min_protective_distance_pct,
+            config.rules.max_protective_distance_pct,
         ):
             logger.info(
-                "skip %s: protective distance below %.2f%%",
+                "skip %s: protective distance outside [%.2f%%, %.2f%%]",
                 signal.symbol,
                 config.rules.min_protective_distance_pct,
+                config.rules.max_protective_distance_pct,
             )
             continue
+        quote = open_quote_usdt(config, signal)
+        if signal.strong_structure:
+            logger.info(
+                "strong structure %s %s quote=%s",
+                signal.symbol,
+                signal.side.value,
+                quote,
+            )
         if live is not None:
             if balance_guard is not None and balance_guard.is_blocked():
                 logger.info("skip %s: insufficient-balance cooldown active", signal.symbol)
                 continue
             try:
                 opened = live.open_with_stop(
-                    conn, signal, protective_price=initial_protection
+                    conn,
+                    signal,
+                    protective_price=initial_protection,
+                    quote_usdt=quote,
                 )
             except InsufficientMarginError:
                 first_failure = (
@@ -297,7 +322,7 @@ def process_symbol_candles(
             )
             continue
         buy = journal_store.insert_simulated_buy(
-            conn, signal, quote_usdt=config.buy_quote_usdt
+            conn, signal, quote_usdt=quote
         )
         if buy is not None:
             _remember_protective_price(
@@ -383,6 +408,10 @@ def _maybe_sell(
             _notify(notifier, f"live position/stop check failed {buy.symbol}: {type(exc).__name__}")
             return False
 
+    # 开仓这根只保留入场时的结构极值，避免同一根上被更近的锚点改掉。
+    if close_time <= entry:
+        return False
+
     candidate = resolve_protective_price(
         candles,
         config.rules,
@@ -395,7 +424,7 @@ def _maybe_sell(
         buy_price=buy.buy_price,
         side=side,
     )
-    # 浮盈每满 1%，锁住 0.5%；再与结构保护价择更严格者。
+    # 浮盈满 2% 锁到开仓价；更紧的保护价只来自新结构极值。
     profit_candidate = profit_step_protective_price(
         buy_price=buy.buy_price,
         latest_price=latest.close,

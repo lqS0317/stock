@@ -132,3 +132,18 @@ def test_protective_distance_rejects_tight_stop():
     assert _protective_distance_ok(
         Decimal("100"), Decimal("101.5"), PatternSide.SHORT, 0.8
     ) is True
+
+
+def test_protective_distance_rejects_wide_stop_above_5_pct():
+    assert _protective_distance_ok(
+        Decimal("100"), Decimal("95.0"), PatternSide.LONG, 0.3, 5.0
+    ) is True
+    assert _protective_distance_ok(
+        Decimal("100"), Decimal("94.99"), PatternSide.LONG, 0.3, 5.0
+    ) is False
+    assert _protective_distance_ok(
+        Decimal("100"), Decimal("105.0"), PatternSide.SHORT, 0.3, 5.0
+    ) is True
+    assert _protective_distance_ok(
+        Decimal("100"), Decimal("105.01"), PatternSide.SHORT, 0.3, 5.0
+    ) is False

@@ -52,11 +52,12 @@ class LiveExecutor:
         signal: PatternSignal,
         *,
         protective_price: Decimal,
+        quote_usdt: Decimal | None = None,
     ) -> LiveOpenResult | None:
         """市价开仓并挂标记价止损；成功后写入本地仓位。"""
         if journal_store.has_open_buy(conn, signal.symbol, side=signal.side.value):
             return None
-        quote = self.config.buy_quote_usdt
+        quote = quote_usdt if quote_usdt is not None else self.config.buy_quote_usdt
         if quote is None or quote <= 0:
             raise ValueError("buy_quote_usdt required for live trading")
 

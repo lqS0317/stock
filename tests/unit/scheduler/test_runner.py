@@ -13,10 +13,37 @@ from paper_observer.patterns.types import PatternSide, PatternSignal, PatternTag
 from paper_observer.scheduler.runner import (
     InsufficientBalanceGuard,
     _maybe_sell,
+    open_quote_usdt,
     process_symbol_candles,
     schedule_loop,
 )
 from tests.helpers import make_candle
+
+
+def test_open_quote_scales_for_strong_structure():
+    config = load_config("config/local.example.yaml")
+    base = PatternSignal(
+        symbol="BTCUSDT",
+        pattern_tag=PatternTag.BOX_BREAKOUT,
+        buy_price=Decimal("100"),
+        projected_price=None,
+        signal_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        rule_version="v3",
+        side=PatternSide.LONG,
+    )
+    strong = PatternSignal(
+        symbol="BTCUSDT",
+        pattern_tag=PatternTag.HIGHER_HIGH,
+        buy_price=Decimal("100"),
+        projected_price=None,
+        signal_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        rule_version="v3",
+        side=PatternSide.LONG,
+        strong_structure=True,
+    )
+    assert config.strong_structure_quote_multiple == Decimal("1.5")
+    assert open_quote_usdt(config, base) == Decimal("100")
+    assert open_quote_usdt(config, strong) == Decimal("150")
 
 
 def test_schedule_loop_continues_after_cycle_failure():

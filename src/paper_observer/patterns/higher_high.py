@@ -23,6 +23,22 @@ def _is_rising(pivots: list[SwingPivot], need: int) -> bool:
     return all(recent[i].price < recent[i + 1].price for i in range(len(recent) - 1))
 
 
+def is_strong_trend(
+    candles: list[ClosedCandle],
+    rules: PatternRuleSet,
+    side: PatternSide,
+) -> bool:
+    """强结构走势：同向至少三组递进的强高点和强低点。"""
+    if len(candles) < 10:
+        return False
+    highs, lows = _structure_pivots(candles, rules)
+    need_h = rules.higher_high.min_swing_highs
+    need_l = rules.higher_high.min_swing_lows
+    if side == PatternSide.LONG:
+        return _is_rising(highs, need_h) and _is_rising(lows, need_l)
+    return _is_falling(highs, need_h) and _is_falling(lows, need_l)
+
+
 def _is_falling(pivots: list[SwingPivot], need: int) -> bool:
     if len(pivots) < need:
         return False
@@ -175,6 +191,7 @@ def detect_higher_high(
         signal_time=latest.close_time,
         rule_version=rules.rule_version,
         protective_price=pullback_level,
+        strong_structure=True,
     )
 
 
@@ -244,4 +261,5 @@ def detect_lower_low(
         rule_version=rules.rule_version,
         protective_price=pullback_level,
         side=PatternSide.SHORT,
+        strong_structure=True,
     )

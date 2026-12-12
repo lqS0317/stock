@@ -1,9 +1,14 @@
 from pathlib import Path
 
 from paper_observer.config.loader import load_rules
-from paper_observer.patterns.higher_high import detect_higher_high, detect_lower_low
+from paper_observer.patterns.higher_high import (
+    detect_higher_high,
+    detect_lower_low,
+    is_strong_trend,
+)
 from paper_observer.patterns.types import PatternSide, PatternTag
 from tests.helpers import (
+    build_box_series,
     build_higher_high_reversal_series,
     build_lower_low_reversal_series,
     make_candle,
@@ -82,6 +87,7 @@ def test_v3_uses_15m_execution_without_htf_filter():
     assert rules.filter_interval == ""
     assert rules.enable_reset_box_break is True
     assert rules.min_protective_distance_pct == 0.3
+    assert rules.max_protective_distance_pct == 0
     assert rules.higher_high.lookback == 60
     assert rules.box.lookback == 60
     assert rules.box.min_lookback == 20
@@ -93,6 +99,18 @@ def test_v3_uses_15m_execution_without_htf_filter():
     assert rules.reclaim.min_wave_leg_bars == 5
     assert rules.reclaim.min_bounce_pct == 0.4
     assert rules.box.retest_max_bars == 6
+
+
+def test_flat_box_is_not_a_strong_trend_and_rising_swings_are():
+    rules = load_rules(Path("config/rules/v2.yaml"))
+    assert is_strong_trend(
+        build_higher_high_reversal_series(), rules, PatternSide.LONG
+    ) is True
+    assert is_strong_trend(
+        build_box_series(lookback=40, breakout=True, strong_highs=True),
+        rules,
+        PatternSide.LONG,
+    ) is False
 
 
 def test_touching_latest_swing_low_without_reversal_does_not_buy():
@@ -110,6 +128,7 @@ def test_pullback_then_reversal_buys_at_reversal_close():
     assert signal.buy_price == candles[-1].close
     assert signal.signal_time == candles[-1].close_time
     assert signal.rule_version == "v2"
+    assert signal.strong_structure is True
 
 
 def test_historical_reversal_is_not_recorded_again():

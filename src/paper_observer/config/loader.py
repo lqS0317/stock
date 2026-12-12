@@ -63,6 +63,7 @@ class PatternRuleSet:
     filter_interval: str = ""
     enable_reset_box_break: bool = False
     min_protective_distance_pct: float = 0.0
+    max_protective_distance_pct: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -97,6 +98,7 @@ class AppConfig:
     hot_symbols_top: int = 0
     hot_symbols_refresh_seconds: int = 1800
     notify: NotifyConfig = NotifyConfig()
+    strong_structure_quote_multiple: Decimal = Decimal("1.5")
 
 
 def setup_logging(level: int = logging.INFO) -> None:
@@ -124,6 +126,19 @@ def _require_positive_decimal(value: Any, name: str) -> Decimal:
     if amount <= 0:
         raise ValueError(f"{name} must be a positive number")
     return amount
+
+
+def _require_quote_multiple(value: Any) -> Decimal:
+    """强结构开仓倍数，至少为 1。"""
+    if isinstance(value, bool) or value is None:
+        raise ValueError("strong_structure_quote_multiple must be >= 1")
+    try:
+        multiple = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError("strong_structure_quote_multiple must be >= 1") from exc
+    if multiple < 1:
+        raise ValueError("strong_structure_quote_multiple must be >= 1")
+    return multiple
 
 
 def _require_positive_float(value: Any, name: str) -> float:
@@ -160,6 +175,16 @@ def load_rules(path: Path | str) -> PatternRuleSet:
     min_protective_distance_pct = float(raw.get("min_protective_distance_pct") or 0)
     if min_protective_distance_pct < 0:
         raise ValueError("min_protective_distance_pct must be >= 0")
+    max_protective_distance_pct = float(raw.get("max_protective_distance_pct") or 0)
+    if max_protective_distance_pct < 0:
+        raise ValueError("max_protective_distance_pct must be >= 0")
+    if (
+        max_protective_distance_pct > 0
+        and min_protective_distance_pct > max_protective_distance_pct
+    ):
+        raise ValueError(
+            "min_protective_distance_pct must be <= max_protective_distance_pct"
+        )
     box_raw = raw.get("box") or {}
     pivot_raw = raw.get("pivot") or {}
     hh_raw = raw.get("higher_high") or {}
@@ -241,6 +266,7 @@ def load_rules(path: Path | str) -> PatternRuleSet:
         filter_interval=filter_interval,
         enable_reset_box_break=enable_reset_box_break,
         min_protective_distance_pct=min_protective_distance_pct,
+        max_protective_distance_pct=max_protective_distance_pct,
         structure_reset_lookback=_require_positive_int(
             raw.get("structure_reset_lookback", max(box.lookback * 3, higher_high.lookback * 3)),
             "structure_reset_lookback",
@@ -411,6 +437,9 @@ def load_config(path: Path | str) -> AppConfig:
         hot_symbols_top=hot_top,
         hot_symbols_refresh_seconds=hot_refresh,
         notify=notify,
+        strong_structure_quote_multiple=_require_quote_multiple(
+            raw.get("strong_structure_quote_multiple", "1.5")
+        ),
     )
 
 

@@ -21,8 +21,9 @@ bind_port: 8765
 scheduler_lock_path: data/paper_observer.scheduler.lock
 rules_path: config/rules/v3.yaml
 
-# 每笔买入使用的 USDT 金额。
+# 每笔买入使用的 USDT 金额。强结构走势按倍数加仓。
 buy_quote_usdt: 100
+strong_structure_quote_multiple: 1.5
 
 # 同向持仓不限制数量（0 表示不限制）。
 max_open_per_side: 0

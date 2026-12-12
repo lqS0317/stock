@@ -171,3 +171,147 @@ def test_structure_window_for_short_starts_at_highest_strong_high():
     window = candles_after_structure_reset(candles, rules, PatternSide.SHORT)
     assert window[0].high == candles[12].high
     assert len(window) == len(candles) - 12
+
+
+def test_structure_window_ignores_nearby_higher_local_low():
+    """相隔不足 5 根且没有创新低的局部分形，不应覆盖有效结构低点。"""
+    from pathlib import Path
+
+    from paper_observer.config.loader import load_rules
+    from paper_observer.patterns.pivots import candles_after_structure_reset
+    from paper_observer.patterns.types import PatternSide
+
+    rules = load_rules(Path("config/rules/v3.yaml"))
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    lows = ["98", "98", "90", "98", "98", "91", "98", "98"]
+    candles = [
+        make_candle(
+            "SOXLUSDT",
+            base + timedelta(minutes=15 * i),
+            open_="99",
+            high="101",
+            low=low,
+            close="99.5",
+            volume="1000",
+        )
+        for i, low in enumerate(lows)
+    ]
+
+    window = candles_after_structure_reset(candles, rules, PatternSide.LONG)
+
+    assert window[0] is candles[2]
+
+
+def test_structure_window_ignores_nearby_lower_local_high():
+    """空头镜像：相隔不足 5 根且没有创新高的局部分形不重置结构。"""
+    from pathlib import Path
+
+    from paper_observer.config.loader import load_rules
+    from paper_observer.patterns.pivots import candles_after_structure_reset
+    from paper_observer.patterns.types import PatternSide
+
+    rules = load_rules(Path("config/rules/v3.yaml"))
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    highs = ["102", "102", "110", "102", "102", "109", "102", "102"]
+    candles = [
+        make_candle(
+            "SOXSUSDT",
+            base + timedelta(minutes=15 * i),
+            open_="101",
+            high=high,
+            low="99",
+            close="100.5",
+            volume="1000",
+        )
+        for i, high in enumerate(highs)
+    ]
+
+    window = candles_after_structure_reset(candles, rules, PatternSide.SHORT)
+
+    assert window[0] is candles[2]
+
+
+def test_separated_higher_low_with_intervening_high_resets_structure():
+    from pathlib import Path
+
+    from paper_observer.config.loader import load_rules
+    from paper_observer.patterns.pivots import candles_after_structure_reset
+    from paper_observer.patterns.types import PatternSide
+
+    rules = load_rules(Path("config/rules/v3.yaml"))
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    lows = ["98", "98", "90", "98", "98", "98", "98", "91", "98", "98"]
+    highs = ["101", "101", "101", "101", "110", "101", "101", "101", "101", "101"]
+    candles = [
+        make_candle(
+            "BTCUSDT",
+            base + timedelta(minutes=15 * i),
+            open_="99",
+            high=highs[i],
+            low=lows[i],
+            close="99.5",
+            volume="1000",
+        )
+        for i in range(len(lows))
+    ]
+
+    window = candles_after_structure_reset(candles, rules, PatternSide.LONG)
+
+    assert window[0] is candles[7]
+
+
+def test_separated_higher_low_without_intervening_high_keeps_structure():
+    from pathlib import Path
+
+    from paper_observer.config.loader import load_rules
+    from paper_observer.patterns.pivots import candles_after_structure_reset
+    from paper_observer.patterns.types import PatternSide
+
+    rules = load_rules(Path("config/rules/v3.yaml"))
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    lows = ["98", "98", "90", "98", "98", "98", "98", "91", "98", "98"]
+    candles = [
+        make_candle(
+            "BTCUSDT",
+            base + timedelta(minutes=15 * i),
+            open_="99",
+            high="101",
+            low=low,
+            close="99.5",
+            volume="1000",
+        )
+        for i, low in enumerate(lows)
+    ]
+
+    window = candles_after_structure_reset(candles, rules, PatternSide.LONG)
+
+    assert window[0] is candles[2]
+
+
+def test_separated_lower_high_with_intervening_low_resets_structure():
+    from pathlib import Path
+
+    from paper_observer.config.loader import load_rules
+    from paper_observer.patterns.pivots import candles_after_structure_reset
+    from paper_observer.patterns.types import PatternSide
+
+    rules = load_rules(Path("config/rules/v3.yaml"))
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    highs = ["102", "102", "110", "102", "102", "102", "102", "109", "102", "102"]
+    lows = ["99", "99", "99", "99", "90", "99", "99", "99", "99", "99"]
+    candles = [
+        make_candle(
+            "ETHUSDT",
+            base + timedelta(minutes=15 * i),
+            open_="101",
+            high=highs[i],
+            low=lows[i],
+            close="100.5",
+            volume="1000",
+        )
+        for i in range(len(highs))
+    ]
+
+    window = candles_after_structure_reset(candles, rules, PatternSide.SHORT)
+
+    assert window[0] is candles[7]

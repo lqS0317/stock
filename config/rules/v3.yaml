@@ -6,8 +6,9 @@ filter_interval: ""
 structure_reset_lookback: 120
 # 确认低/高点后直接破箱；回踩仍保留。
 enable_reset_box_break: true
-# 开仓保护价相对进场至少这么远（%）。
+# 开仓保护价相对进场至少这么远（%）；0 表示不限制。不设上限。
 min_protective_distance_pct: 0.3
+max_protective_distance_pct: 0
 
 box:
   lookback: 60
