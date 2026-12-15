@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -64,6 +65,7 @@ class PatternRuleSet:
     enable_reset_box_break: bool = False
     min_protective_distance_pct: float = 0.0
     max_protective_distance_pct: float = 0.0
+    structure_interval: str = ""
 
 
 @dataclass(frozen=True)
@@ -99,6 +101,8 @@ class AppConfig:
     hot_symbols_refresh_seconds: int = 1800
     notify: NotifyConfig = NotifyConfig()
     strong_structure_quote_multiple: Decimal = Decimal("1.5")
+    # 仅由调度器设置，不写入 YAML。
+    entries_after: datetime | None = None
 
 
 def setup_logging(level: int = logging.INFO) -> None:
@@ -169,6 +173,12 @@ def load_rules(path: Path | str) -> PatternRuleSet:
         raise ValueError("filter_interval must be 1m, 5m, or 15m")
     if interval not in {"1m", "5m", "15m"}:
         raise ValueError("interval must be 1m, 5m, or 15m")
+    structure_interval = str(raw.get("structure_interval") or "").strip()
+    if structure_interval and (
+        structure_interval != "1h" or interval != "15m"
+        or rule_version != "v3" or filter_interval
+    ):
+        raise ValueError("structure_interval requires v3, 1h structure, 15m entry and no filter_interval")
     enable_reset_box_break = raw.get("enable_reset_box_break", False)
     if not isinstance(enable_reset_box_break, bool):
         raise ValueError("enable_reset_box_break must be true or false")
@@ -264,6 +274,7 @@ def load_rules(path: Path | str) -> PatternRuleSet:
         rule_version=rule_version,
         interval=interval,
         filter_interval=filter_interval,
+        structure_interval=structure_interval,
         enable_reset_box_break=enable_reset_box_break,
         min_protective_distance_pct=min_protective_distance_pct,
         max_protective_distance_pct=max_protective_distance_pct,

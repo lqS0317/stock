@@ -160,7 +160,7 @@ def test_long_reclaim_buys_only_after_formed_wave_high_breaks():
     signal = detect_reset_reclaim(candles, RULES)
     assert signal is not None
     assert signal.side == PatternSide.LONG
-    assert signal.pattern_tag == PatternTag.BOX_BREAKOUT
+    assert signal.pattern_tag == PatternTag.RANGE_BREAKOUT
     assert signal.buy_price == Decimal("47.50")
     # 止损用左侧横盘低点（L2），不是绝对新低 L3。
     assert signal.protective_price == Decimal("45.00")
@@ -183,7 +183,7 @@ def test_short_reclaim_mirrors_long():
     signal = detect_reset_reclaim(mirror_candles(candles, ceiling=Decimal("100")), RULES)
     assert signal is not None
     assert signal.side == PatternSide.SHORT
-    assert signal.pattern_tag == PatternTag.BOX_BREAKDOWN
+    assert signal.pattern_tag == PatternTag.RANGE_BREAKDOWN
     assert signal.protective_price == Decimal("55.00")  # 100 - 45
 
 

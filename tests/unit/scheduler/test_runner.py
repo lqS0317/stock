@@ -46,6 +46,56 @@ def test_open_quote_scales_for_strong_structure():
     assert open_quote_usdt(config, strong) == Decimal("150")
 
 
+@pytest.mark.parametrize(
+    ("side", "stop", "strong", "expected_quote"),
+    [
+        (PatternSide.LONG, "0.13455", True, "150"),
+        (PatternSide.SHORT, "0.18955", False, "100"),
+    ],
+)
+def test_paper_open_uses_fixed_quote_with_wide_initial_stop(
+    tmp_path, monkeypatch, side, stop, strong, expected_quote
+):
+    example = Path("config/local.example.yaml").read_text(encoding="utf-8")
+    settings = tmp_path / "local.yaml"
+    # 老配置即使残留该字段，也不能再据此缩仓。
+    settings.write_text(f"{example}\npaper_risk_budget_usdt: 2\n", encoding="utf-8")
+    config = load_config(settings)
+    conn = store.connect(config.database_url)
+    candle = make_candle(
+        "ATUSDT",
+        datetime(2026, 1, 1, tzinfo=timezone.utc),
+        open_="0.16000",
+        high="0.16300",
+        low="0.15900",
+        close="0.16205",
+        volume="1000",
+    )
+    signal = PatternSignal(
+        symbol=candle.symbol,
+        pattern_tag=PatternTag.BOX_BREAKOUT if side == PatternSide.LONG else PatternTag.BOX_BREAKDOWN,
+        buy_price=candle.close,
+        projected_price=None,
+        signal_time=candle.close_time,
+        rule_version="v3",
+        protective_price=Decimal(stop),
+        side=side,
+        strong_structure=strong,
+    )
+    monkeypatch.setattr(
+        "paper_observer.scheduler.runner.detect_signals",
+        lambda *_args, **_kwargs: [signal],
+    )
+
+    now = candle.close_time + timedelta(seconds=1)
+    inserted = process_symbol_candles(conn, config, [candle], now=now)
+    assert len(inserted) == 1
+    assert process_symbol_candles(conn, config, [candle], now=now) == []
+    (buy,) = store.list_buys(conn)
+    assert buy.protective_price == signal.protective_price
+    assert buy.quote_usdt == Decimal(expected_quote)
+
+
 def test_schedule_loop_continues_after_cycle_failure():
     config = MagicMock()
     config.poll_interval_seconds = 1

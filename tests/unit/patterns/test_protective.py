@@ -88,40 +88,108 @@ def test_short_protective_price_starts_above_entry_and_only_moves_down():
     ) == Decimal("103")
 
 
-def test_long_profit_step_locks_entry_only_after_two_percent():
+def test_long_profit_step_tiers_slow_down_at_higher_gains():
     assert profit_step_protective_price(
         buy_price=Decimal("100"),
-        latest_price=Decimal("101.99"),
+        latest_price=Decimal("102.99"),
         side=PatternSide.LONG,
     ) is None
     assert profit_step_protective_price(
         buy_price=Decimal("100"),
-        latest_price=Decimal("102"),
+        latest_price=Decimal("103"),
         side=PatternSide.LONG,
-    ) == Decimal("100")
+    ) == Decimal("100.5")
     assert profit_step_protective_price(
         buy_price=Decimal("100"),
-        latest_price=Decimal("104"),
+        latest_price=Decimal("106"),
         side=PatternSide.LONG,
-    ) == Decimal("100")
-
-
-def test_short_profit_step_locks_entry_only_after_two_percent():
+    ) == Decimal("102")
     assert profit_step_protective_price(
         buy_price=Decimal("100"),
-        latest_price=Decimal("98.01"),
+        latest_price=Decimal("109"),
+        side=PatternSide.LONG,
+    ) == Decimal("103.5")
+    assert profit_step_protective_price(
+        buy_price=Decimal("100"),
+        latest_price=Decimal("112"),
+        side=PatternSide.LONG,
+    ) == Decimal("105")
+    assert profit_step_protective_price(
+        buy_price=Decimal("100"),
+        latest_price=Decimal("115"),
+        side=PatternSide.LONG,
+    ) == Decimal("106")
+    assert profit_step_protective_price(
+        buy_price=Decimal("100"),
+        latest_price=Decimal("123.09"),
+        side=PatternSide.LONG,
+    ) == Decimal("108")
+
+
+def test_short_profit_step_tiers_slow_down_at_higher_gains():
+    assert profit_step_protective_price(
+        buy_price=Decimal("100"),
+        latest_price=Decimal("97.01"),
         side=PatternSide.SHORT,
     ) is None
     assert profit_step_protective_price(
         buy_price=Decimal("100"),
-        latest_price=Decimal("98"),
+        latest_price=Decimal("97"),
         side=PatternSide.SHORT,
-    ) == Decimal("100")
+    ) == Decimal("99.5")
     assert profit_step_protective_price(
         buy_price=Decimal("100"),
-        latest_price=Decimal("96"),
+        latest_price=Decimal("94"),
         side=PatternSide.SHORT,
-    ) == Decimal("100")
+    ) == Decimal("98")
+    assert profit_step_protective_price(
+        buy_price=Decimal("100"),
+        latest_price=Decimal("91"),
+        side=PatternSide.SHORT,
+    ) == Decimal("96.5")
+    assert profit_step_protective_price(
+        buy_price=Decimal("100"),
+        latest_price=Decimal("88"),
+        side=PatternSide.SHORT,
+    ) == Decimal("95")
+    assert profit_step_protective_price(
+        buy_price=Decimal("100"),
+        latest_price=Decimal("85"),
+        side=PatternSide.SHORT,
+    ) == Decimal("94")
+
+
+def test_favorable_close_uses_best_close_after_entry_and_ignores_wicks():
+    from datetime import datetime, timezone
+
+    from paper_observer.patterns.protective import favorable_close
+    from tests.helpers import make_candle
+
+    entry = datetime(2026, 12, 12, 8, 14, 59, 999000, tzinfo=timezone.utc)
+    base = datetime(2026, 12, 12, 8, 0, tzinfo=timezone.utc)
+    candles = [
+        make_candle("ATUSDT", base, open_="100", high="101", low="99", close="100", volume="1"),
+        make_candle(
+            "ATUSDT",
+            base.replace(minute=15),
+            open_="100",
+            high="130",
+            low="99",
+            close="106",
+            volume="1",
+        ),
+        make_candle(
+            "ATUSDT",
+            base.replace(minute=30),
+            open_="106",
+            high="108",
+            low="70",
+            close="104",
+            volume="1",
+        ),
+    ]
+    assert favorable_close(candles, entry_time=entry, side=PatternSide.LONG) == Decimal("106")
+    assert favorable_close(candles, entry_time=entry, side=PatternSide.SHORT) == Decimal("104")
 
 
 def test_v3_intermediate_higher_low_does_not_raise_protective_without_new_structure():

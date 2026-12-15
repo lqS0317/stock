@@ -53,6 +53,45 @@ def test_v3_box_counts_confirmed_pivots_without_strong_wick_requirement():
     ) == (Decimal("99.50"), Decimal("101.20"))
 
 
+def test_v3_directional_swings_are_not_a_box():
+    """高低点同向递进是波段，不能当成箱体。"""
+    from paper_observer.patterns.box_breakout import _v3_box_shape
+
+    moment = build_box_series(lookback=5)[0].open_time
+    highs = [
+        SwingPivot("high", 2, Decimal("110"), moment),
+        SwingPivot("high", 7, Decimal("108"), moment),
+        SwingPivot("high", 12, Decimal("106"), moment),
+    ]
+    lows = [
+        SwingPivot("low", 4, Decimal("100"), moment),
+        SwingPivot("low", 9, Decimal("98"), moment),
+        SwingPivot("low", 14, Decimal("96"), moment),
+    ]
+    bars = build_box_series(lookback=5)[:-1]
+    assert _v3_box_shape(Decimal("96"), Decimal("106"), highs, lows, bars) is False
+
+
+def test_v3_box_rejects_a_close_that_already_left_the_range():
+    from paper_observer.patterns.box_breakout import _v3_box_shape
+
+    bars = build_box_series(lookback=20, breakout=False, strong_highs=True)[:-1]
+    moment = bars[0].open_time
+    highs = [SwingPivot("high", i, Decimal("101.20"), moment) for i in (4, 9, 14)]
+    lows = [SwingPivot("low", i, Decimal("99.50"), moment) for i in (2, 7, 12)]
+    leaked = make_candle(
+        bars[10].symbol,
+        bars[10].open_time,
+        open_="100.40",
+        high="102.00",
+        low="100.00",
+        close="101.80",
+        volume="1000",
+    )
+    bars[10] = leaked
+    assert _v3_box_shape(Decimal("99.50"), Decimal("101.20"), highs, lows, bars) is False
+
+
 def _retest(candles, *, close: str = "101.30", low: str = "100.90"):
     last = candles[-1]
     return make_candle(
@@ -533,10 +572,8 @@ def test_soxl_1745_breakout_replay_ignores_1700_false_low():
 
     assert reset_window[0].open_time == base + timedelta(hours=6, minutes=15)
     assert reset_window[0].low == Decimal("28.29000")
-    assert signal is not None
-    assert signal.side == PatternSide.LONG
-    assert signal.buy_price == Decimal("30.33000")
-    assert signal.protective_price == Decimal("28.29000")
+    # 高低点在抬高，这段是波段，不按箱体开仓。
+    assert signal is None
 
 
 def test_power_reversal_breaks_left_structure_then_blocks_old_short_box():
@@ -598,11 +635,9 @@ def test_power_reversal_breaks_left_structure_then_blocks_old_short_box():
         rules,
     )
 
-    assert reversal_signal is not None
-    assert reversal_signal.side == PatternSide.LONG
-    assert reversal_signal.buy_price == Decimal("0.1331600")
-    assert mirrored_reversal is not None
-    assert mirrored_reversal.side == PatternSide.SHORT
+    # 箱沿没有被重复贴近，收盘也已经离开，不按箱体反转开仓。
+    assert reversal_signal is None
+    assert mirrored_reversal is None
 
     already_broken = list(candles[:21])
     previous = already_broken[-2]
@@ -711,8 +746,6 @@ def test_soxs_short_uses_box_left_of_new_high_before_right_structure_forms():
     signal = detect_reset_box_break(candles[: entry + 1], rules)
     later = detect_reset_box_break(candles, rules)
 
-    assert signal is not None
-    assert signal.side == PatternSide.SHORT
-    assert signal.buy_price == Decimal("55.65000")
-    assert signal.protective_price == Decimal("59.29000")
+    # 左侧是下降波段，不是贴边箱体。
+    assert signal is None
     assert later is None

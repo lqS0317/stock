@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS simulated_buys (
   entry_order_id TEXT,
   stop_order_id TEXT,
   position_qty NUMERIC,
+  box_reentry_price NUMERIC,
+  paper_checked_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL
 );
 

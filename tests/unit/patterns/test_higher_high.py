@@ -146,9 +146,10 @@ def test_historical_reversal_is_not_recorded_again():
     assert detect_higher_high(candles + [stayed], RULES) is None
 
 
-def test_reversal_close_must_break_the_pullback_candle_high():
+def test_reversal_close_only_checks_pullback_close_not_wick():
     candles = build_higher_high_reversal_series()
     last = candles[-1]
+    # 回踩棒 close=104.50, high=105.50；只看收盘价，超过 104.50 即确认，不要求过上影线 105.50。
     candles[-1] = make_candle(
         last.symbol,
         last.open_time,
@@ -156,6 +157,17 @@ def test_reversal_close_must_break_the_pullback_candle_high():
         high="105.40",
         low="104.20",
         close="105.40",
+        volume="1000",
+    )
+    assert detect_higher_high(candles, RULES) is not None
+
+    candles[-1] = make_candle(
+        last.symbol,
+        last.open_time,
+        open_="104.50",
+        high="105.80",
+        low="104.20",
+        close="104.50",
         volume="1000",
     )
     assert detect_higher_high(candles, RULES) is None

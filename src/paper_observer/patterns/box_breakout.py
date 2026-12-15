@@ -14,7 +14,7 @@ from paper_observer.patterns.pivots import (
     extract_strong_pivot_lows,
     structure_windows_after_resets,
 )
-from paper_observer.patterns.higher_high import is_strong_trend
+from paper_observer.patterns.higher_high import _is_falling, _is_rising, is_strong_trend
 from paper_observer.patterns.types import PatternSide, PatternSignal, PatternTag
 
 
@@ -154,6 +154,65 @@ def _validate_box(
     return box_low, box_high
 
 
+def _v3_entry_box(
+    bars: list[ClosedCandle],
+    bounds: tuple[Decimal, Decimal],
+    rules: PatternRuleSet,
+) -> bool:
+    """开仓前再确认：这段是贴边的箱体，不是同向递进的波段。"""
+    box_low, box_high = bounds
+    highs = extract_pivot_highs(bars, left=rules.pivot.left, right=rules.pivot.right)
+    lows = extract_pivot_lows(bars, left=rules.pivot.left, right=rules.pivot.right)
+    return _v3_box_shape(box_low, box_high, highs, lows, bars)
+
+
+def _v3_box_shape(
+    box_low: Decimal,
+    box_high: Decimal,
+    highs: list[SwingPivot],
+    lows: list[SwingPivot],
+    bars: list[ClosedCandle],
+) -> bool:
+    """有效高低点之后：同向递进是波段；箱体要贴边，且收盘留在箱子里。"""
+    swing = (_is_rising(highs, 3) and _is_rising(lows, 3)) or (
+        _is_falling(highs, 3) and _is_falling(lows, 3)
+    )
+    if swing:
+        return False
+    ready = _box_edges_ready_index(bars, box_low, box_high, highs, lows)
+    outside = [
+        candle.close
+        for candle in (bars[ready + 1 :] if ready is not None else [])
+        if candle.close < box_low or candle.close > box_high
+    ]
+    if ready is None or outside:
+        return False
+    height = box_high - box_low
+    band = height * Decimal("0.25")
+    near_high = sum(1 for pivot in highs if abs(pivot.price - box_high) <= band)
+    near_low = sum(1 for pivot in lows if abs(pivot.price - box_low) <= band)
+    return near_high >= 2 and near_low >= 2
+
+
+def _box_edges_ready_index(
+    bars: list[ClosedCandle],
+    box_low: Decimal,
+    box_high: Decimal,
+    highs: list[SwingPivot],
+    lows: list[SwingPivot],
+) -> int | None:
+    """箱顶和箱底都已经出现之后，才检查后面的收盘有没有提前离开。"""
+    high_at = [pivot.index for pivot in highs if pivot.price == box_high]
+    low_at = [pivot.index for pivot in lows if pivot.price == box_low]
+    if not high_at:
+        high_at = [index for index, candle in enumerate(bars) if candle.high == box_high]
+    if not low_at:
+        low_at = [index for index, candle in enumerate(bars) if candle.low == box_low]
+    if not high_at or not low_at:
+        return None
+    return max(min(high_at), min(low_at))
+
+
 def box_range_low(window: list[ClosedCandle], rules: PatternRuleSet) -> Decimal | None:
     """窗口本身是有效箱体时返回最低价。不要求已经突破。"""
     lookback = rules.box.lookback
@@ -202,39 +261,45 @@ def detect_box_breakout(
 def detect_reset_box_break(
     candles: list[ClosedCandle],
     rules: PatternRuleSet,
+    *,
+    structure_candles: list[ClosedCandle] | None = None,
 ) -> PatternSignal | None:
     """
-    有效高低点出现后，只按第一个横盘或箱体的突破、跌破选择方向。
+    有效高低点出现后，先看这段是波段还是箱体。
 
-    单独的高低点不参与。若最新端点与箱体之间已有反向高低点脱离箱体，
-    不再回头使用这个旧箱体。左侧箱体边界停在最新端点确认时。仅 v3。
+    高低点同向递进的是波段，不在这里开仓。箱体要有上下沿被重复贴近，
+    而且这段里的收盘价不能提前离开箱子。仅 v3。
     """
-    if rules.rule_version != "v3":
+    if rules.rule_version != "v3" or len(candles) < 2:
         return None
+    separate = structure_candles is not None
     for side in (PatternSide.LONG, PatternSide.SHORT):
         windows = structure_windows_after_resets(
-            candles,
+            structure_candles if separate else candles,
             rules,
             side,
             include_equal_box_touches=True,
         )
-        window = _first_structure_window(windows, rules, side)
-        if window is None:
-            continue
-        structure = _structure_body(window, windows[0], rules)
-        reversal = _detect_current_reversal_break(
-            candles,
-            rules,
-            side=side,
-            structure=structure,
+        structure = _first_structure_window(
+            windows, rules, side, includes_signal=not separate
         )
-        if reversal is not None:
-            return reversal
+        if structure is None:
+            continue
+        if not separate:
+            reversal = _detect_current_reversal_break(
+                candles,
+                rules,
+                side=side,
+                structure=structure,
+            )
+            if reversal is not None:
+                return reversal
         signal = _detect_reset_box_break_on_series(
             candles,
             rules,
             side=side,
             structure=structure,
+            volume_scale=4 if separate else 1,
         )
         if signal is not None:
             return signal
@@ -245,20 +310,24 @@ def _first_structure_window(
     windows: list[list[ClosedCandle]],
     rules: PatternRuleSet,
     side: PatternSide,
+    *,
+    includes_signal: bool,
 ) -> list[ClosedCandle] | None:
     """从最新端点向左，返回第一个已经成形的结构。"""
     if not windows:
         return None
     for window in windows:
-        structure = _structure_body(window, windows[0], rules)
+        structure = _structure_body(window, windows[0], rules, includes_signal=includes_signal)
         if len(structure) < 2:
             continue
         bounds = evolving_box_bounds(structure, rules, side=side)
         if bounds is None:
             continue
-        if _opposite_swing_left_the_range(windows, window, rules, side, bounds):
+        if _opposite_swing_left_the_range(
+            windows, window, rules, side, bounds, includes_signal=includes_signal
+        ):
             return None
-        return window
+        return structure
     return None
 
 
@@ -268,6 +337,8 @@ def _opposite_swing_left_the_range(
     rules: PatternRuleSet,
     side: PatternSide,
     bounds: tuple[Decimal, Decimal],
+    *,
+    includes_signal: bool,
 ) -> bool:
     """箱体与最新端点之间出现反向脱离的高低点时，这段不是横盘。"""
     box_low, box_high = bounds
@@ -275,7 +346,7 @@ def _opposite_swing_left_the_range(
     for window in windows:
         if window[0].open_time == box_window[0].open_time:
             return False
-        body = _structure_body(window, windows[0], rules)
+        body = _structure_body(window, windows[0], rules, includes_signal=includes_signal)
         if side == PatternSide.SHORT:
             pivots = extract_pivot_lows(
                 body, left=rules.pivot.left, right=rules.pivot.right
@@ -301,26 +372,24 @@ def _structure_body(
     window: list[ClosedCandle],
     newest: list[ClosedCandle],
     rules: PatternRuleSet,
+    *,
+    includes_signal: bool,
 ) -> list[ClosedCandle]:
     """左侧结构只取到最新端点确认完成；右侧结构保留到信号棒之前。"""
-    if len(window) < 2:
-        return window[:-1]
-    if window[0].open_time == newest[0].open_time:
-        return window[:-1]
+    body = window[:-1] if includes_signal else window
+    if not body or body[0].open_time == newest[0].open_time:
+        return body
     anchor_index = next(
         (
             index
-            for index, candle in enumerate(window)
+            for index, candle in enumerate(body)
             if candle.open_time == newest[0].open_time
         ),
         None,
     )
     if anchor_index is None:
-        return window[:-1]
-    confirmed_end = anchor_index + rules.pivot.right
-    if confirmed_end >= len(window) - 1:
-        return window[:-1]
-    return window[: confirmed_end + 1]
+        return body
+    return body[: anchor_index + rules.pivot.right + 1]
 
 
 def _detect_current_reversal_break(
@@ -336,7 +405,7 @@ def _detect_current_reversal_break(
         return None
     body = structure
     bounds = evolving_box_bounds(body, rules, side=side)
-    if bounds is None:
+    if bounds is None or not _v3_entry_box(body, bounds, rules):
         return None
     box_low, box_high = bounds
     avg_volume = sum((c.volume for c in body), Decimal("0")) / Decimal(len(body))
@@ -388,18 +457,19 @@ def _detect_reset_box_break_on_series(
     *,
     side: PatternSide,
     structure: list[ClosedCandle] | None = None,
+    volume_scale: int = 1,
 ) -> PatternSignal | None:
     min_lookback = getattr(rules.box, "min_lookback", rules.box.lookback)
     body = structure if structure is not None else candles[:-1]
     if len(candles) < 2 or len(body) < min_lookback:
         return None
     bounds = evolving_box_bounds(body, rules, side=side)
-    if bounds is None:
+    if bounds is None or not _v3_entry_box(body, bounds, rules):
         return None
     box_low, box_high = bounds
     prev = candles[-2]
     latest = candles[-1]
-    avg_volume = sum((c.volume for c in body), Decimal("0")) / Decimal(len(body))
+    avg_volume = sum((c.volume for c in body), Decimal("0")) / (len(body) * volume_scale)
     if avg_volume <= 0:
         return None
     if latest.volume < Decimal(str(rules.box.volume_multiple)) * avg_volume:
@@ -419,6 +489,7 @@ def _detect_reset_box_break_on_series(
             protective_price=_structure_extreme(body, PatternSide.LONG),
             side=PatternSide.LONG,
             strong_structure=is_strong_trend(body, rules, PatternSide.LONG),
+            box_reentry_price=box_high if rules.structure_interval else None,
         )
 
     if not (prev.close >= box_low > latest.close):
@@ -433,6 +504,7 @@ def _detect_reset_box_break_on_series(
         protective_price=_structure_extreme(body, PatternSide.SHORT),
         side=PatternSide.SHORT,
         strong_structure=is_strong_trend(body, rules, PatternSide.SHORT),
+        box_reentry_price=box_low if rules.structure_interval else None,
     )
 
 

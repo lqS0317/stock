@@ -32,7 +32,7 @@ higher_high:
   min_swing_lows: 3
   pullback_tolerance_pct: 0.25
 
-# 见底/见顶后突破「左侧横盘或明显波段」：多空对称。
+# 左右侧横盘：极值确认后，右侧收盘突破左侧平台。与箱体分开。
 reclaim:
   min_wave_leg_bars: 5
   min_bounce_pct: 0.4

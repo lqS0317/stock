@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
+from datetime import datetime, timezone
+from decimal import ROUND_DOWN, Decimal
 
 from paper_observer.config.loader import PatternRuleSet
 from paper_observer.market.models import ClosedCandle
@@ -24,13 +25,43 @@ from paper_observer.patterns.pivots import (
 from paper_observer.patterns.types import PatternSide, PatternTag
 
 
+def favorable_close(
+    candles: list[ClosedCandle],
+    *,
+    entry_time: datetime,
+    side: PatternSide,
+) -> Decimal | None:
+    """开仓之后各根 K 线的最优收盘价。多头取最高收盘，空头取最低收盘，不看影线。"""
+    entry = entry_time if entry_time.tzinfo else entry_time.replace(tzinfo=timezone.utc)
+    closes: list[Decimal] = []
+    for candle in candles:
+        close_time = (
+            candle.close_time
+            if candle.close_time.tzinfo
+            else candle.close_time.replace(tzinfo=timezone.utc)
+        )
+        if close_time > entry:
+            closes.append(candle.close)
+    if not closes:
+        return None
+    if PatternSide(side) == PatternSide.SHORT:
+        return min(closes)
+    return max(closes)
+
+
 def profit_step_protective_price(
     *,
     buy_price: Decimal,
     latest_price: Decimal,
     side: PatternSide = PatternSide.LONG,
 ) -> Decimal | None:
-    """浮盈满 2% 后把保护价锁到开仓价。未满 2% 不产生候选，之后不再按百分比上移。"""
+    """结构还不明确时，按开仓后的最优收盘价分档锁利，后面逐步放缓避免洗掉结构。
+
+    - < 3%：不产生候选；
+    - 3% ~ <6%：锁 +0.5%（覆盖手续费保本）；
+    - 6% / 9% / 12%：分别锁 +2% / +3.5% / +5%；
+    - 12% 以后：每多 3% 只多锁 +1%。
+    """
     if buy_price <= 0:
         return None
     direction = PatternSide(side)
@@ -38,9 +69,23 @@ def profit_step_protective_price(
         profit_pct = (latest_price - buy_price) / buy_price * Decimal("100")
     else:
         profit_pct = (buy_price - latest_price) / buy_price * Decimal("100")
-    if profit_pct < Decimal("2"):
+    if profit_pct < Decimal("3"):
         return None
-    return buy_price
+    if profit_pct < Decimal("6"):
+        locked_pct = Decimal("0.5")
+    elif profit_pct < Decimal("9"):
+        locked_pct = Decimal("2")
+    elif profit_pct < Decimal("12"):
+        locked_pct = Decimal("3.5")
+    else:
+        extra_steps = ((profit_pct - Decimal("12")) / Decimal("3")).to_integral_value(
+            rounding=ROUND_DOWN
+        )
+        locked_pct = Decimal("5") + extra_steps * Decimal("1")
+    offset = buy_price * locked_pct / Decimal("100")
+    if direction == PatternSide.LONG:
+        return buy_price + offset
+    return buy_price - offset
 
 
 def advance_protective_price(

@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -18,7 +19,7 @@ from paper_observer.market.binance_um import BinanceUMPublicClient
 from paper_observer.market.trading_client import InsufficientMarginError
 from paper_observer.metrics.performance import compute_metrics
 from paper_observer.market.models import ClosedCandle
-from paper_observer.market.poller import require_closed_contiguous
+from paper_observer.market.poller import drop_forming_candles, require_closed_contiguous
 from paper_observer.market.universe import HotUniverseCache, merge_scan_symbols
 from paper_observer.patterns.box_breakout import (
     detect_box_breakout,
@@ -28,13 +29,15 @@ from paper_observer.patterns.higher_high import detect_higher_high, detect_lower
 from paper_observer.patterns.htf_bias import filter_signals_by_htf_bias, htf_rules_for
 from paper_observer.patterns.protective import (
     advance_protective_price,
+    favorable_close,
     profit_step_protective_price,
     resolve_protective_price,
 )
 from paper_observer.patterns.reclaim import detect_reset_reclaim
 from paper_observer.patterns.trend_invalidation import filter_signals_by_trend_validity
-from paper_observer.patterns.types import PatternSide, PatternSignal
+from paper_observer.patterns.types import PatternSide, PatternSignal, PatternTag
 from paper_observer.notify.notifier import Notifier
+from paper_observer.scheduler.paper_exit import MS, MINUTE, evaluate_paper_protection, new_checkpoint
 from paper_observer.trading.live_executor import LiveExecutor
 
 logger = logging.getLogger("paper_observer.scheduler")
@@ -120,8 +123,29 @@ def detect_signals(
     htf_candles: list[ClosedCandle] | None = None,
 ) -> list[PatternSignal]:
     """对已校验的收盘序列跑形态；缺棒应由调用方先失败关闭。"""
+    if config.rules.structure_interval:
+        if len(candles) < 2:
+            return []
+        if config.entries_after is not None and candles[-1].close_time <= config.entries_after:
+            return []
+        hour_start = candles[-1].open_time.replace(minute=0, second=0, microsecond=0)
+        hourly = _closed_hourly_at(htf_candles, hour_start, symbol=candles[-1].symbol)
+        if not hourly:
+            return []
+        rules = config.rules
+        candidates = [
+            detect_reset_box_break(candles, rules, structure_candles=hourly)
+            if rules.enable_reset_box_break else None,
+            detect_higher_high(hourly, rules, entry_candles=candles),
+            detect_lower_low(hourly, rules, entry_candles=candles),
+            detect_reset_reclaim(hourly, rules, entry_candles=candles),
+        ]
+        return filter_signals_by_trend_validity(
+            [signal for signal in candidates if signal is not None], hourly, rules
+        )
+
     signals: list[PatternSignal] = []
-    # 箱体回踩 +（可选）确认低点后直接破箱 + 高低点 + 见底/顶破横盘。
+    # 箱体突破、左右侧横盘、高低点抬高或降低。
     box = detect_box_breakout(candles, config.rules)
     if box is not None:
         signals.append(box)
@@ -141,6 +165,21 @@ def detect_signals(
     # 抬高趋势跌破前低禁多；下跌趋势涨破前高禁空。
     signals = filter_signals_by_trend_validity(signals, candles, config.rules)
     return filter_signals_by_htf_bias(signals, htf_candles, config.rules)
+
+
+def _closed_hourly_at(
+    candles: list[ClosedCandle] | None, hour_start: datetime, *, symbol: str
+) -> list[ClosedCandle] | None:
+    """截至整点已经完整收盘的小时序列；缺失或过期时不用旧结构。"""
+    hour = timedelta(hours=1)
+    closed = require_closed_contiguous(candles or [], now=hour_start, interval=hour)
+    if (
+        not closed
+        or closed[-1].open_time != hour_start - hour
+        or any(bar.symbol != symbol for bar in closed)
+    ):
+        return None
+    return closed
 
 
 def open_quote_usdt(config: AppConfig, signal: PatternSignal) -> Decimal:
@@ -182,8 +221,12 @@ def process_symbol_candles(
     notifier: Notifier | None = None,
     htf_candles: list[ClosedCandle] | None = None,
     balance_guard: InsufficientBalanceGuard | None = None,
+    mark_candles: list[ClosedCandle] | None = None,
+    allow_entries: bool = True,
+    recovered_edges: dict[int, Decimal] | None = None,
 ) -> list[int]:
     """处理单符号 K 线；返回新插入的 buy id 列表。"""
+    paper_mtf = bool(config.rules.structure_interval and not config.live_trading and live is None)
     closed = require_closed_contiguous(
         candles,
         now=now,
@@ -191,6 +234,15 @@ def process_symbol_candles(
     )
     if closed is None:
         logger.info("fail-closed: missing bars or no closed candles")
+        if paper_mtf and mark_candles:
+            # 15m 失败不妨碍已挂保护价；仅缺少必须重算的那根收盘时暂停回放。
+            symbol = mark_candles[0].symbol
+            for buy in journal_store.list_open_buys(conn, symbol):
+                _manage_paper_protection(
+                    conn, buy, config, drop_forming_candles(candles, now=now),
+                    htf_candles or [], mark_candles, now=now or datetime.now(timezone.utc),
+                    recovered_edge=(recovered_edges or {}).get(buy.id),
+                )
         return []
 
     htf_closed: list[ClosedCandle] | None = None
@@ -201,21 +253,44 @@ def process_symbol_candles(
             interval=_interval_delta(config.rules.filter_interval),
         )
 
-    # 买入和保护价只看最近 lookback 根，再加上最新一根。
+    # 执行和盈亏管理保留近期收盘 K 线；小时结构单独校验。
     signal_candles = _buy_window(closed, config)
     symbol = closed[-1].symbol
+    protection_candles = None
+    if config.rules.structure_interval and not paper_mtf:
+        # 实盘保留原来的结构保护价更新逻辑。
+        last_entry_bar = closed[-1]
+        hour_start = last_entry_bar.open_time.replace(minute=0, second=0, microsecond=0)
+        if last_entry_bar.open_time.minute == 45:
+            hour_start += timedelta(hours=1)
+        protection_candles = _closed_hourly_at(htf_candles, hour_start, symbol=symbol)
+        if protection_candles and protection_candles[-1].close_time > last_entry_bar.close_time:
+            protection_candles = None
     open_sides: set[str] = set()
-    for open_buy in journal_store.list_open_buys(conn, closed[-1].symbol):
-        if _maybe_sell(conn, open_buy, signal_candles, config, live=live, notifier=notifier):
+    for open_buy in journal_store.list_open_buys(conn, symbol):
+        sold = (
+            _manage_paper_protection(
+                conn, open_buy, config, closed, htf_candles or [], mark_candles or [],
+                now=now or datetime.now(timezone.utc),
+                recovered_edge=(recovered_edges or {}).get(open_buy.id),
+            )
+            if paper_mtf else _maybe_sell(
+                conn, open_buy, signal_candles, config, live=live, notifier=notifier,
+                protection_candles=protection_candles,
+            )
+        )
+        if sold:
             continue
         _save_metrics(conn, open_buy, closed, now)
         open_sides.add(open_buy.side)
 
+    if not allow_entries:
+        return []
     inserted_ids: list[int] = []
     signals = detect_signals(
         signal_candles,
         config,
-        htf_candles=htf_closed,
+        htf_candles=htf_candles if config.rules.structure_interval else htf_closed,
     )
     if signals:
         logger.info(
@@ -224,6 +299,8 @@ def process_symbol_candles(
             ", ".join(f"{s.pattern_tag.value}/{s.side.value}" for s in signals),
         )
     for signal in signals:
+        if paper_mtf and journal_store.has_paper_exit_since(conn, signal):
+            continue
         if signal.side.value in open_sides:
             logger.info(
                 "skip %s %s: open simulated buy exists",
@@ -322,14 +399,10 @@ def process_symbol_candles(
             )
             continue
         buy = journal_store.insert_simulated_buy(
-            conn, signal, quote_usdt=quote
+            conn, signal, quote_usdt=quote, initial_protection=initial_protection,
+            paper_checked_at=signal.signal_time if paper_mtf else None,
         )
         if buy is not None:
-            _remember_protective_price(
-                conn,
-                buy.id,
-                initial_protection,
-            )
             _save_metrics(conn, buy, closed, now)
             inserted_ids.append(buy.id)
             open_sides.add(buy.side)
@@ -343,6 +416,7 @@ def _buy_window(candles: list[ClosedCandle], config: AppConfig) -> list[ClosedCa
         reset,
         config.rules.box.lookback,
         config.rules.higher_high.lookback,
+        120 if config.rules.structure_interval else 0,
     ) + config.rules.box.retest_max_bars + 1
     if len(candles) <= size:
         return candles
@@ -359,12 +433,69 @@ def _interval_delta(interval: str) -> timedelta:
     raise ValueError(f"unsupported interval: {interval}")
 
 
-def _remember_protective_price(
+def _recover_box_edge(
+    buy: SimulatedBuy, config: AppConfig, candles: list[ClosedCandle], hourly: list[ClosedCandle],
+) -> Decimal | None:
+    """精确重现原开仓才补齐原箱沿；不拿当前箱体冒充。"""
+    if buy.pattern_tag not in (PatternTag.BOX_BREAKOUT, PatternTag.BOX_BREAKDOWN):
+        return None
+    at_entry = require_closed_contiguous(candles, now=buy.entry_time)
+    if not at_entry or at_entry[-1].close_time != buy.entry_time:
+        return None
+    for signal in detect_signals(
+        at_entry, replace(config, entries_after=None), htf_candles=hourly
+    ):
+        if (
+            signal.pattern_tag.value == buy.pattern_tag
+            and signal.side.value == buy.side
+            and signal.buy_price == buy.buy_price
+        ):
+            return signal.box_reentry_price
+    return None
+
+
+def _manage_paper_protection(
     conn,
-    buy_id: int,
-    level: Decimal,
-) -> None:
-    journal_store.update_protective_price(conn, buy_id, level)
+    buy: SimulatedBuy,
+    config: AppConfig,
+    candles: list[ClosedCandle],
+    hourly: list[ClosedCandle],
+    marks: list[ClosedCandle],
+    *,
+    now: datetime,
+    recovered_edge: Decimal | None = None,
+) -> bool:
+    edge = buy.box_reentry_price
+    if edge is None:
+        edge = recovered_edge or _recover_box_edge(buy, config, candles, hourly)
+        if (
+            edge is None and buy.paper_checked_at is None
+            and buy.pattern_tag in (PatternTag.BOX_BREAKOUT, PatternTag.BOX_BREAKDOWN)
+        ):
+            logger.info("original box edge unavailable for paper buy %s; keep price stop", buy.id)
+
+    start = buy.paper_checked_at if buy.paper_checked_at is not None else new_checkpoint(now)
+    progress = evaluate_paper_protection(
+        replace(buy, box_reentry_price=edge), config.rules,
+        checked_at=start, now=now, mark_candles=marks, entry_candles=candles,
+        hourly_candles=hourly,
+    )
+    if progress.exit is not None:
+        exit = progress.exit
+        sold = journal_store.close_paper_buy(
+            conn, buy, checked_at=progress.checked_at,
+            protective_price=progress.protective_price, box_reentry_price=edge,
+            sell_price=exit.price, sell_time=exit.time,
+        )
+        if sold:
+            logger.info("paper sell %s %s at %s: %s", buy.symbol, buy.side, exit.price, exit.reason)
+        return sold
+    if progress.checked_at != buy.paper_checked_at or edge != buy.box_reentry_price:
+        journal_store.save_paper_protection(
+            conn, buy, checked_at=progress.checked_at,
+            protective_price=progress.protective_price, box_reentry_price=edge,
+        )
+    return False
 
 
 def _maybe_sell(
@@ -375,6 +506,7 @@ def _maybe_sell(
     *,
     live: LiveExecutor | None = None,
     notifier: Notifier | None = None,
+    protection_candles: list[ClosedCandle] | None = None,
 ) -> bool:
     """更新保护价；实盘以交易所仓位为准，模拟以收盘跌破保护价为准。"""
     latest = candles[-1]
@@ -412,23 +544,28 @@ def _maybe_sell(
     if close_time <= entry:
         return False
 
-    candidate = resolve_protective_price(
-        candles,
-        config.rules,
-        buy.pattern_tag,
-        buy.side,
-    )
+    structure = protection_candles if config.rules.structure_interval else candles
+    candidate = None
+    if structure and (not config.rules.structure_interval or structure[-1].close_time > entry):
+        candidate = resolve_protective_price(
+            structure, config.rules, buy.pattern_tag, buy.side
+        )
     level = advance_protective_price(
         current=buy.protective_price,
         candidate=candidate,
         buy_price=buy.buy_price,
         side=side,
     )
-    # 浮盈满 2% 锁到开仓价；更紧的保护价只来自新结构极值。
-    profit_candidate = profit_step_protective_price(
-        buy_price=buy.buy_price,
-        latest_price=latest.close,
-        side=side,
+    # 收盘浮盈满 3% 起分档锁利；更紧的保护价仍来自新结构极值。
+    favorable = favorable_close(candles, entry_time=entry, side=side)
+    profit_candidate = (
+        profit_step_protective_price(
+            buy_price=buy.buy_price,
+            latest_price=favorable,
+            side=side,
+        )
+        if favorable is not None
+        else None
     )
     level = advance_protective_price(
         current=level,
@@ -543,11 +680,27 @@ def _run_once_connected(
 
     if fixtures_dir is not None:
         for path in sorted(Path(fixtures_dir).glob("*.json")):
+            if config.rules.structure_interval and path.name.endswith((".1h.json", ".mark-1m.json")):
+                continue
             candles = load_fixture_candles(path)
             if not candles:
                 continue
             # 用最后一根 close_time 作为“现在”，保证样本全部视为已收盘
             now = max(c.close_time for c in candles)
+            hourly_path = path.with_suffix(".1h.json")
+            hourly = (
+                load_fixture_candles(hourly_path)
+                if config.rules.structure_interval and hourly_path.is_file()
+                else None
+            )
+            marks_path = path.with_suffix(".mark-1m.json")
+            marks = (
+                load_fixture_candles(marks_path)
+                if config.rules.structure_interval and marks_path.is_file()
+                else None
+            )
+            if marks:
+                now = max(now, max(mark.close_time for mark in marks))
             total += len(
                 process_symbol_candles(
                     conn,
@@ -556,7 +709,9 @@ def _run_once_connected(
                     now=now,
                     live=executor,
                     notifier=alerts,
+                    htf_candles=hourly,
                     balance_guard=balance_guard,
+                    mark_candles=marks,
                 )
             )
         return total
@@ -577,7 +732,7 @@ def _run_once_connected(
         hot_symbols=hot,
         scan_symbols=symbols,
     )
-    if not symbols:
+    if not symbols and not (config.rules.structure_interval and executor is None):
         logger.info("skip scan: no manual symbols and hot universe empty")
         return total
     logger.info(
@@ -587,6 +742,8 @@ def _run_once_connected(
         len(hot),
         config.fetch_concurrency,
     )
+    if config.rules.structure_interval:
+        logger.info("structure=%s entry=%s", config.rules.structure_interval, config.rules.interval)
     total += _scan_symbols(
         conn,
         config,
@@ -596,7 +753,18 @@ def _run_once_connected(
         notifier=alerts,
         balance_guard=balance_guard,
     )
+    if config.rules.structure_interval:
+        logger.info("dual-timeframe scan complete: inserted=%s", total)
     return total
+
+
+@dataclass(frozen=True)
+class _SymbolBars:
+    candles: list[ClosedCandle]
+    hourly: list[ClosedCandle] | None
+    marks: list[ClosedCandle]
+    recovered_edges: dict[int, Decimal]
+    catching_up: bool
 
 
 def _scan_symbols(
@@ -611,24 +779,48 @@ def _scan_symbols(
 ) -> int:
     """并发拉取 K 线，回到当前线程后再写数据库。"""
     interval = config.rules.interval
-    filter_interval = (config.rules.filter_interval or "").strip()
+    filter_interval = config.rules.structure_interval or config.rules.filter_interval
     need_htf = bool(filter_interval and filter_interval != interval)
-    workers = max(1, min(config.fetch_concurrency, len(symbols)))
-    candles_by_symbol: dict[str, list[ClosedCandle]] = {}
-    htf_by_symbol: dict[str, list[ClosedCandle]] = {}
+    paper_mtf = bool(config.rules.structure_interval and not config.live_trading and live is None)
+    scanned_at = datetime.now(timezone.utc)
+    mark_starts: dict[str, datetime] = {}
+    legacy_boxes: dict[str, list[SimulatedBuy]] = {}
+    if paper_mtf:
+        for buy in journal_store.list_open_buys(conn):
+            start = (buy.paper_checked_at or new_checkpoint(scanned_at)) + MS
+            mark_starts[buy.symbol] = min(mark_starts.get(buy.symbol, start), start)
+            if buy.box_reentry_price is None and buy.pattern_tag in (
+                PatternTag.BOX_BREAKOUT, PatternTag.BOX_BREAKDOWN
+            ):
+                legacy_boxes.setdefault(buy.symbol, []).append(buy)
+    entry_symbols = set(symbols)
+    managed_symbols = merge_scan_symbols(symbols, list(mark_starts))
+    workers = max(1, min(config.fetch_concurrency, len(managed_symbols)))
+    results: dict[str, _SymbolBars] = {}
     errors: dict[str, Exception] = {}
 
-    def fetch(
-        symbol: str,
-    ) -> tuple[str, list[ClosedCandle], list[ClosedCandle] | None]:
+    def fetch(symbol: str) -> _SymbolBars:
+        mark_start = mark_starts.get(symbol)
+        pending_minutes = max(0, (scanned_at - mark_start) // MINUTE) if mark_start else 0
+        batch = min(pending_minutes, 1500)
+        end = mark_start + batch * MINUTE - MS if mark_start and batch else None
+        catching_up = pending_minutes > batch
+        # 长时间停机时按同一历史批次取 15m/1h，避免标记价与最新 K 线互不重叠。
+        end_arg = {"end_time_ms": int(end.timestamp() * 1000)} if catching_up and end else {}
         limit = max(
             200,
             getattr(config.rules, "structure_reset_lookback", config.rules.box.lookback * 3)
             + config.rules.box.retest_max_bars
             + 1,
+            batch // 15 + 2,
         )
-        limit = min(limit, 1500)
-        candles = um.fetch_klines(symbol, interval=interval, limit=limit)
+        try:
+            candles = um.fetch_klines(symbol, interval=interval, limit=min(limit, 1500), **end_arg)
+        except Exception as exc:
+            if mark_start is None:
+                raise
+            candles = []
+            logger.warning("entry candles unavailable for %s: %s", symbol, type(exc).__name__)
         htf: list[ClosedCandle] | None = None
         if need_htf:
             htf_scaled = htf_rules_for(config.rules)
@@ -640,51 +832,89 @@ def _scan_symbols(
                     + htf_scaled.box.retest_max_bars
                     + 1,
                 )
-            htf = um.fetch_klines(
-                symbol, interval=filter_interval, limit=min(htf_limit, 1500)
-            )
-        return symbol, candles, htf
+            if config.rules.structure_interval:
+                htf_limit = max(
+                    htf_limit, config.rules.structure_reset_lookback,
+                    config.rules.higher_high.lookback,
+                    batch // 60 + config.rules.structure_reset_lookback + 2,
+                )
+            try:
+                htf = um.fetch_klines(
+                    symbol, interval=filter_interval, limit=min(htf_limit, 1500), **end_arg
+                )
+            except Exception as exc:
+                if not config.rules.structure_interval:
+                    raise
+                logger.warning("hourly structure unavailable for %s: %s", symbol, type(exc).__name__)
+        marks: list[ClosedCandle] = []
+        if mark_start is not None and end is not None:
+            try:
+                marks = um.fetch_mark_klines(
+                    symbol, start_time_ms=int(mark_start.timestamp() * 1000),
+                    end_time_ms=int(end.timestamp() * 1000), limit=batch,
+                )
+            except Exception as exc:
+                logger.warning("mark prices unavailable for %s: %s", symbol, type(exc).__name__)
+        recovered: dict[int, Decimal] = {}
+        for buy in legacy_boxes.get(symbol, []):
+            if candles and htf and candles[0].close_time <= buy.entry_time and (
+                htf[0].open_time + timedelta(hours=config.rules.structure_reset_lookback)
+                <= buy.entry_time
+            ):
+                continue  # 正常扫描窗口本身已覆盖原始结构。
+            try:
+                at_entry = int(buy.entry_time.timestamp() * 1000)
+                original_trades = um.fetch_klines(symbol, interval="15m", limit=3, end_time_ms=at_entry)
+                original_hours = um.fetch_klines(
+                    symbol, interval="1h", limit=config.rules.structure_reset_lookback + 2,
+                    end_time_ms=at_entry,
+                )
+                edge = _recover_box_edge(buy, config, original_trades, original_hours)
+                if edge is not None:
+                    recovered[buy.id] = edge
+            except Exception as exc:
+                logger.info("original box replay unavailable for %s: %s", symbol, type(exc).__name__)
+        return _SymbolBars(candles, htf, marks, recovered, catching_up)
 
     if workers == 1:
-        for symbol in symbols:
+        for symbol in managed_symbols:
             try:
-                _, candles, htf = fetch(symbol)
-                candles_by_symbol[symbol] = candles
-                if htf is not None:
-                    htf_by_symbol[symbol] = htf
+                results[symbol] = fetch(symbol)
             except Exception as exc:
                 errors[symbol] = exc
             if config.request_delay_ms:
                 time.sleep(config.request_delay_ms / 1000.0)
     else:
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kline") as pool:
-            futures = {pool.submit(fetch, symbol): symbol for symbol in symbols}
+            futures = {pool.submit(fetch, symbol): symbol for symbol in managed_symbols}
             for future in as_completed(futures):
                 symbol = futures[future]
                 try:
-                    _, candles, htf = future.result()
-                    candles_by_symbol[symbol] = candles
-                    if htf is not None:
-                        htf_by_symbol[symbol] = htf
+                    results[symbol] = future.result()
                 except Exception as exc:
                     errors[symbol] = exc
 
     total = 0
-    for symbol in symbols:
+    for symbol in managed_symbols:
         if symbol in errors:
             # 单个合约失败关闭，不影响本轮其他合约和已有记录。
             logger.warning("market error for %s: %s", symbol, errors[symbol])
             continue
         try:
+            bars = results[symbol]
             total += len(
                 process_symbol_candles(
                     conn,
                     config,
-                    candles_by_symbol[symbol],
+                    bars.candles,
+                    now=scanned_at if paper_mtf else None,
                     live=live,
                     notifier=notifier,
-                    htf_candles=htf_by_symbol.get(symbol),
+                    htf_candles=bars.hourly,
                     balance_guard=balance_guard,
+                    mark_candles=bars.marks,
+                    allow_entries=symbol in entry_symbols and not bars.catching_up,
+                    recovered_edges=bars.recovered_edges,
                 )
             )
         except Exception as exc:
@@ -702,6 +932,11 @@ def schedule_loop(
     """按配置间隔轮询。"""
     delay = sleeper if sleeper is not None else time.sleep
     if run_cycle is None:
+        if config.rules.structure_interval:
+            # 重启不补开启动前已收盘的信号；持仓管理照常执行。
+            started_at = datetime.now(timezone.utc)
+            config = replace(config, entries_after=started_at)
+            logger.info("new entries require a close after %s", started_at.isoformat())
         hot_cache = HotUniverseCache()
         balance_guard = InsufficientBalanceGuard()
 

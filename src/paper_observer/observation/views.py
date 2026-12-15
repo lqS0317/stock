@@ -20,6 +20,8 @@ _SHANGHAI = ZoneInfo("Asia/Shanghai")
 _PATTERN_LABELS = {
     "box_breakout": "箱体突破",
     "box_breakdown": "箱体跌破",
+    "range_breakout": "横盘突破",
+    "range_breakdown": "横盘跌破",
     "higher_high": "高低点抬高",
     "lower_low": "高低点降低",
 }

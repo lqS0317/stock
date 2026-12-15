@@ -31,13 +31,29 @@ def connect(database_url: str) -> DbConnection:
 
 
 def init_db(conn: DbConnection) -> None:
-    """初始化全新 PostgreSQL schema；本功能不迁移 SQLite 数据。"""
+    """初始化 PostgreSQL schema，并补齐旧 PostgreSQL 表的可选字段。"""
     schema = _SCHEMA_PATH.read_text(encoding="utf-8")
     with conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock(648311, hashtext(current_schema()))")
         for statement in schema.split(";"):
             sql = statement.strip()
             if sql:
                 conn.execute(sql)
+        columns = conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM pg_attribute
+            WHERE attrelid = 'simulated_buys'::regclass AND NOT attisdropped
+              AND attname IN ('box_reentry_price', 'paper_checked_at')
+            """
+        ).fetchone()
+        if columns["n"] != 2:
+            conn.execute(
+                """
+                ALTER TABLE simulated_buys
+                  ADD COLUMN IF NOT EXISTS box_reentry_price NUMERIC,
+                  ADD COLUMN IF NOT EXISTS paper_checked_at TIMESTAMPTZ
+                """
+            )
 
 
 def update_live_orders(
@@ -173,7 +189,12 @@ def has_open_buy(
     return get_open_buy(conn, symbol, side=side) is not None
 
 
-def list_open_buys(conn: DbConnection, symbol: str) -> list[SimulatedBuy]:
+def list_open_buys(conn: DbConnection, symbol: str | None = None) -> list[SimulatedBuy]:
+    if symbol is None:
+        rows = conn.execute(
+            "SELECT * FROM simulated_buys WHERE status = 'open' ORDER BY id ASC"
+        ).fetchall()
+        return [_row_to_buy(row) for row in rows]
     rows = conn.execute(
         """
         SELECT * FROM simulated_buys
@@ -222,6 +243,9 @@ def insert_simulated_buy(
     conn: DbConnection,
     signal: PatternSignal,
     quote_usdt: Decimal | None = None,
+    *,
+    initial_protection: Decimal | None = None,
+    paper_checked_at: datetime | None = None,
 ) -> SimulatedBuy | None:
     """插入模拟买入；同方向已有 open 时跳过。"""
     entry_time = signal.signal_time.astimezone(timezone.utc).isoformat()
@@ -238,8 +262,9 @@ def insert_simulated_buy(
         """
         INSERT INTO simulated_buys (
           symbol, pattern_tag, side, buy_price, projected_price,
-          entry_time, rule_version, status, quote_usdt, created_at
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'open', %s, %s)
+          entry_time, rule_version, status, quote_usdt, created_at,
+          protective_price, box_reentry_price, paper_checked_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'open', %s, %s, %s, %s, %s)
         ON CONFLICT (symbol, side) WHERE status = 'open' DO NOTHING
         RETURNING id
         """,
@@ -253,6 +278,9 @@ def insert_simulated_buy(
             signal.rule_version,
             str(quote_usdt) if quote_usdt is not None else None,
             now,
+            initial_protection,
+            signal.box_reentry_price if paper_checked_at is not None else None,
+            paper_checked_at,
         ),
     )
     row = cur.fetchone()
@@ -269,6 +297,67 @@ def update_protective_price(
         (str(protective_price), buy_id),
     )
     conn.commit()
+
+
+def save_paper_protection(
+    conn: DbConnection,
+    buy: SimulatedBuy,
+    *,
+    checked_at: datetime,
+    protective_price: Decimal | None,
+    box_reentry_price: Decimal | None,
+) -> None:
+    """保护价和标记价扫描位置一起提交，避免重启后用新价重判旧影线。"""
+    conn.execute(
+        """
+        UPDATE simulated_buys
+        SET protective_price = %s, paper_checked_at = %s,
+            box_reentry_price = COALESCE(box_reentry_price, %s)
+        WHERE id = %s AND status = 'open'
+          AND paper_checked_at IS NOT DISTINCT FROM %s
+        """,
+        (protective_price, checked_at, box_reentry_price, buy.id, buy.paper_checked_at),
+    )
+
+
+def has_paper_exit_since(conn: DbConnection, signal: PatternSignal) -> bool:
+    # 卖出时间在旧 schema 中保留到秒；同一收盘秒也算已处理。
+    return conn.execute(
+        """
+        SELECT 1 FROM simulated_buys
+        WHERE symbol = %s AND side = %s AND status = 'closed' AND sell_time >= %s
+        LIMIT 1
+        """,
+        (signal.symbol, signal.side.value, signal.signal_time.replace(microsecond=0)),
+    ).fetchone() is not None
+
+
+def close_paper_buy(
+    conn: DbConnection,
+    buy: SimulatedBuy,
+    *,
+    checked_at: datetime,
+    protective_price: Decimal | None,
+    box_reentry_price: Decimal | None,
+    sell_price: Decimal,
+    sell_time: datetime,
+) -> bool:
+    """出场和本轮生效的保护价一起落账；旧扫描结果不能覆盖更新的进度。"""
+    cur = conn.execute(
+        """
+        UPDATE simulated_buys
+        SET status = 'closed', sell_price = %s, sell_time = %s,
+            protective_price = %s, paper_checked_at = %s,
+            box_reentry_price = COALESCE(box_reentry_price, %s)
+        WHERE id = %s AND status = 'open'
+          AND paper_checked_at IS NOT DISTINCT FROM %s
+        """,
+        (
+            sell_price, sell_time.replace(microsecond=0), protective_price, checked_at,
+            box_reentry_price, buy.id, buy.paper_checked_at,
+        ),
+    )
+    return cur.rowcount == 1
 
 
 def close_simulated_buy(
@@ -380,6 +469,8 @@ def _row_to_buy(row: dict[str, Any]) -> SimulatedBuy:
             else None
         ),
         position_qty=_optional_decimal(row, "position_qty"),
+        box_reentry_price=_optional_decimal(row, "box_reentry_price"),
+        paper_checked_at=_optional_time(row, "paper_checked_at"),
     )
 
 

@@ -26,3 +26,5 @@ class SimulatedBuy:
     entry_order_id: str | None = None
     stop_order_id: str | None = None
     position_qty: Decimal | None = None
+    box_reentry_price: Decimal | None = None
+    paper_checked_at: datetime | None = None

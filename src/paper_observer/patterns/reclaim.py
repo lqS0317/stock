@@ -1,4 +1,4 @@
-"""见底后突破左侧横盘/波段高做多；见顶后跌破左侧横盘/波段低做空。"""
+"""左右侧横盘：极值确认后，右侧收盘突破左侧平台。与箱体分开。"""
 
 from __future__ import annotations
 
@@ -18,18 +18,23 @@ from paper_observer.patterns.types import PatternSide, PatternSignal, PatternTag
 def detect_reset_reclaim(
     candles: list[ClosedCandle],
     rules: PatternRuleSet,
+    *,
+    entry_candles: list[ClosedCandle] | None = None,
 ) -> PatternSignal | None:
     """
-    多头：下跌中形成左侧横盘或明显波段（低→高）后创出新低，右侧收盘突破该高点；
-         保护价=横盘/波段低点。
-    空头：完全镜像。横盘与大波段同一套规则，不限最大振幅。仅 v3。
+    左右侧横盘，不是箱体。
+
+    多头：新低确认后，右侧收盘突破它左边那段平台的高点；保护价用平台低点。
+    空头：完全镜像。仅 v3。
     """
     if rules.rule_version != "v3" or len(candles) < 10:
         return None
-    long_signal = _detect_long_reclaim(candles, rules)
+    if entry_candles is not None and len(entry_candles) < 2:
+        return None
+    long_signal = _detect_long_reclaim(candles, rules, entry_candles)
     if long_signal is not None:
         return long_signal
-    return _detect_short_reclaim(candles, rules)
+    return _detect_short_reclaim(candles, rules, entry_candles)
 
 
 def _search_window(
@@ -115,7 +120,8 @@ def _iter_formed_wave_low_before_high(
 
 
 def _detect_long_reclaim(
-    candles: list[ClosedCandle], rules: PatternRuleSet
+    candles: list[ClosedCandle], rules: PatternRuleSet,
+    entry_candles: list[ClosedCandle] | None,
 ) -> PatternSignal | None:
     search = _search_window(candles, rules)
     left = rules.pivot.left
@@ -131,13 +137,12 @@ def _detect_long_reclaim(
         return None
     reset = lows[-1]
     # 新低自身也须确认完毕，才谈右侧突破。
-    if reset.index + right >= len(search) - 1:
+    if reset.index + right >= len(search) - int(entry_candles is None):
         return None
     if highs[-1].index >= reset.index:
         return None
 
-    prev = search[-2]
-    latest = search[-1]
+    prev, latest = (search if entry_candles is None else entry_candles)[-2:]
     min_h = rules.higher_high.min_swing_highs
     min_l = rules.higher_high.min_swing_lows
     for wave_high, plateau_low in _iter_formed_wave_high_before_low(
@@ -162,7 +167,7 @@ def _detect_long_reclaim(
             continue
         return PatternSignal(
             symbol=latest.symbol,
-            pattern_tag=PatternTag.BOX_BREAKOUT,
+            pattern_tag=PatternTag.RANGE_BREAKOUT,
             buy_price=latest.close,
             projected_price=None,
             signal_time=latest.close_time,
@@ -175,7 +180,8 @@ def _detect_long_reclaim(
 
 
 def _detect_short_reclaim(
-    candles: list[ClosedCandle], rules: PatternRuleSet
+    candles: list[ClosedCandle], rules: PatternRuleSet,
+    entry_candles: list[ClosedCandle] | None,
 ) -> PatternSignal | None:
     search = _search_window(candles, rules)
     left = rules.pivot.left
@@ -190,13 +196,12 @@ def _detect_short_reclaim(
     if not lows or not highs:
         return None
     reset = highs[-1]
-    if reset.index + right >= len(search) - 1:
+    if reset.index + right >= len(search) - int(entry_candles is None):
         return None
     if lows[-1].index >= reset.index:
         return None
 
-    prev = search[-2]
-    latest = search[-1]
+    prev, latest = (search if entry_candles is None else entry_candles)[-2:]
     min_h = rules.higher_high.min_swing_highs
     min_l = rules.higher_high.min_swing_lows
     for wave_low, plateau_high in _iter_formed_wave_low_before_high(
@@ -220,7 +225,7 @@ def _detect_short_reclaim(
             continue
         return PatternSignal(
             symbol=latest.symbol,
-            pattern_tag=PatternTag.BOX_BREAKDOWN,
+            pattern_tag=PatternTag.RANGE_BREAKDOWN,
             buy_price=latest.close,
             projected_price=None,
             signal_time=latest.close_time,

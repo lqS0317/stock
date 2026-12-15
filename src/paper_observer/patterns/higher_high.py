@@ -77,6 +77,7 @@ def _clears_newer_pivot(
     *,
     confirm_idx: int,
     side: PatternSide,
+    entry_close: Decimal,
 ) -> bool:
     """旧结构确认后若又形成普通端点，入场必须先收盘突破该最新端点。"""
     extractor = (
@@ -86,11 +87,28 @@ def _clears_newer_pivot(
     newer = [pivot for pivot in pivots if pivot.index > confirm_idx]
     if not newer:
         return True
-    latest = candles[-1]
     barrier = newer[-1].price
     if side == PatternSide.LONG:
-        return latest.close > barrier
-    return latest.close < barrier
+        return entry_close > barrier
+    return entry_close < barrier
+
+
+def _entry_pair(
+    candles: list[ClosedCandle],
+    entry_candles: list[ClosedCandle] | None,
+    confirm_idx: int,
+) -> tuple[ClosedCandle, ClosedCandle] | None:
+    if entry_candles is None:
+        if confirm_idx >= len(candles) - 2:
+            return None
+        return candles[-2], candles[-1]
+    if len(entry_candles) < 2:
+        return None
+    pullback, latest = entry_candles[-2:]
+    # 不把小时结构确认之前发生的回踩当成可交易的回踩。
+    if pullback.open_time < candles[confirm_idx].close_time:
+        return None
+    return pullback, latest
 
 
 def previous_swing_low(
@@ -110,12 +128,14 @@ def previous_swing_low(
 def detect_higher_high(
     candles: list[ClosedCandle],
     rules: PatternRuleSet,
+    *,
+    entry_candles: list[ClosedCandle] | None = None,
 ) -> PatternSignal | None:
     """
     1) 需要足够抬高的摆动高低点；
     2) 收盘突破前高仅确认结构，不买入；
     3) 回踩区域以确认时的最新摆动低点为中心；
-    4) 回踩棒触及区域且未收破下沿，下一根收盘突破回踩棒高点才买入。
+    4) 回踩棒触及区域且未收破下沿，下一根收盘转强才买入。
     """
     if len(candles) < 10:
         return None
@@ -131,13 +151,14 @@ def detect_higher_high(
 
     # 找到“确认棒”：收盘价首次严格高于确认前的最新摆动高点
     confirm_idx: int | None = None
+    lag = rules.pivot.right if entry_candles is not None else 1
     for i, bar in enumerate(candles):
-        prior_highs = [p for p in highs if p.index < i]
+        prior_highs = [p for p in highs if p.index <= i - lag]
         if len(prior_highs) < min_h:
             continue
         if not _is_rising(prior_highs, min_h):
             continue
-        prior_lows = [p for p in lows if p.index < i]
+        prior_lows = [p for p in lows if p.index <= i - lag]
         if len(prior_lows) < min_l or not _is_rising(prior_lows, min_l):
             continue
         if rules.rule_version == "v3" and prior_lows[-1] != lows[-1]:
@@ -151,7 +172,7 @@ def detect_higher_high(
         return None
 
     # 确认当下用于回踩和初始保护的最新抬高低点。
-    lows_at_confirm = [p for p in lows if p.index < confirm_idx]
+    lows_at_confirm = [p for p in lows if p.index <= confirm_idx - lag]
     if len(lows_at_confirm) < min_l:
         return None
     pullback_level = lows_at_confirm[-1].price
@@ -163,17 +184,17 @@ def detect_higher_high(
     high_band = pullback_level * (Decimal("1") + tol)
 
     # 最新两根必须依次完成“回踩”和“重新转强”，不补记历史信号。
-    if confirm_idx >= len(candles) - 2:
+    pair = _entry_pair(candles, entry_candles, confirm_idx)
+    if pair is None:
         return None
-    latest = candles[-1]
-    pullback = candles[-2]
+    pullback, latest = pair
     touches_band = (
         low_band <= pullback.low <= high_band
         if rules.rule_version == "v3"
         else pullback.low <= high_band and pullback.high >= low_band
     )
     holds_band = pullback.close >= low_band
-    turns_up = latest.close > pullback.high and latest.close > pullback_level
+    turns_up = latest.close > pullback.close and latest.close > pullback_level
     if not touches_band or not holds_band or not turns_up:
         return None
     if not _clears_newer_pivot(
@@ -181,6 +202,7 @@ def detect_higher_high(
         rules,
         confirm_idx=confirm_idx,
         side=PatternSide.LONG,
+        entry_close=latest.close,
     ):
         return None
     return PatternSignal(
@@ -198,6 +220,8 @@ def detect_higher_high(
 def detect_lower_low(
     candles: list[ClosedCandle],
     rules: PatternRuleSet,
+    *,
+    entry_candles: list[ClosedCandle] | None = None,
 ) -> PatternSignal | None:
     """高低点下降：跌破确认后，反弹至最近高点并重新转弱时做空。"""
     candles = candles[-rules.higher_high.lookback :]
@@ -210,9 +234,10 @@ def detect_lower_low(
         return None
 
     confirm_idx: int | None = None
+    lag = rules.pivot.right if entry_candles is not None else 1
     for i, bar in enumerate(candles):
-        prior_highs = [p for p in highs if p.index < i]
-        prior_lows = [p for p in lows if p.index < i]
+        prior_highs = [p for p in highs if p.index <= i - lag]
+        prior_lows = [p for p in lows if p.index <= i - lag]
         if not _is_falling(prior_highs, min_h) or not _is_falling(
             prior_lows, min_l
         ):
@@ -222,10 +247,10 @@ def detect_lower_low(
         if bar.close < prior_lows[-1].price:
             confirm_idx = i
             break
-    if confirm_idx is None or confirm_idx >= len(candles) - 2:
+    if confirm_idx is None:
         return None
 
-    highs_at_confirm = [p for p in highs if p.index < confirm_idx]
+    highs_at_confirm = [p for p in highs if p.index <= confirm_idx - lag]
     if len(highs_at_confirm) < min_h:
         return None
     pullback_level = highs_at_confirm[-1].price
@@ -234,15 +259,17 @@ def detect_lower_low(
     )
     low_band = pullback_level * (Decimal("1") - tolerance)
     high_band = pullback_level * (Decimal("1") + tolerance)
-    rally = candles[-2]
-    latest = candles[-1]
+    pair = _entry_pair(candles, entry_candles, confirm_idx)
+    if pair is None:
+        return None
+    rally, latest = pair
     touches_band = (
         low_band <= rally.high <= high_band
         if rules.rule_version == "v3"
         else rally.low <= high_band and rally.high >= low_band
     )
     holds_band = rally.close <= high_band
-    turns_down = latest.close < rally.low and latest.close < pullback_level
+    turns_down = latest.close < rally.close and latest.close < pullback_level
     if not touches_band or not holds_band or not turns_down:
         return None
     if not _clears_newer_pivot(
@@ -250,6 +277,7 @@ def detect_lower_low(
         rules,
         confirm_idx=confirm_idx,
         side=PatternSide.SHORT,
+        entry_close=latest.close,
     ):
         return None
     return PatternSignal(

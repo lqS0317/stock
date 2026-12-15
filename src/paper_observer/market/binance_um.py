@@ -166,6 +166,24 @@ class BinanceUMPublicClient:
             raise ValueError("empty klines payload")
         return [self._parse_kline(symbol, row) for row in payload]
 
+    def fetch_mark_klines(
+        self, symbol: str, *, start_time_ms: int, end_time_ms: int, limit: int
+    ) -> list[ClosedCandle]:
+        """以 1m 标记价 K 线复现实盘 MARK_PRICE 保护触发。"""
+        if _SYMBOL_RE.fullmatch(symbol) is None:
+            raise ValueError("invalid symbol")
+        payload = self._request(
+            f"{self.base_url}/fapi/v1/markPriceKlines",
+            params={
+                "symbol": symbol, "interval": "1m", "limit": limit,
+                "startTime": start_time_ms, "endTime": end_time_ms,
+            },
+        ).json()
+        if not isinstance(payload, list):
+            raise ValueError("invalid mark klines payload")
+        # 标记价 K 线的 volume 字段没有成交量含义，平仓逻辑只使用 OHLC。
+        return [self._parse_kline(symbol, row) for row in payload]
+
     @staticmethod
     def _parse_kline(symbol: str, row: list[Any]) -> ClosedCandle:
         # Binance: [open_time, o, h, l, c, volume, close_time, ...]

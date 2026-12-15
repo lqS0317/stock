@@ -11,6 +11,8 @@ from enum import Enum
 class PatternTag(str, Enum):
     BOX_BREAKOUT = "box_breakout"
     BOX_BREAKDOWN = "box_breakdown"
+    RANGE_BREAKOUT = "range_breakout"
+    RANGE_BREAKDOWN = "range_breakdown"
     HIGHER_HIGH = "higher_high"
     LOWER_LOW = "lower_low"
 
@@ -31,3 +33,4 @@ class PatternSignal:
     protective_price: Decimal | None = None
     side: PatternSide = PatternSide.LONG
     strong_structure: bool = False
+    box_reentry_price: Decimal | None = None

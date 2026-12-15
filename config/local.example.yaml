@@ -19,6 +19,7 @@ bind_port: 8765
 
 # 数据库 URL 从本机 .env.postgres 读取；模拟盘与实盘使用独立 PostgreSQL 数据库。
 scheduler_lock_path: data/paper_observer.scheduler.lock
+# 使用 1h 判断结构、15m 触发入场时，改用 config/rules/v3-1h-15m.yaml。
 rules_path: config/rules/v3.yaml
 
 # 每笔买入使用的 USDT 金额。强结构走势按倍数加仓。
